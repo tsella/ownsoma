@@ -111,9 +111,21 @@ struct Sleep24hSummary: Equatable, Sendable, Codable {
     }
 
     var efficiency: Double? {
-        let span = totalAsleepSeconds + awakeSeconds
-        guard span > 0, totalAsleepSeconds > 0 else { return nil }
-        return totalAsleepSeconds / span
+        SleepScoreCalculator.efficiency(asleep: totalAsleepSeconds, awake: awakeSeconds)
+    }
+
+    /// Composite 0...100 sleep score delegated to canonical `SleepScoreCalculator` so Day,
+    /// W/M/Y, Readiness, and Watch surfaces always agree for the same night.
+    var sleepScore: Int? {
+        SleepScoreCalculator.score(
+            asleepHours: totalAsleepHours,
+            restorativeShare: restorativeShare,
+            efficiency: efficiency
+        )
+    }
+
+    var sleepScoreTier: ReadinessTier {
+        ReadinessTier.forScore(sleepScore ?? 0)
     }
 
     func segment(at date: Date) -> SleepSegment? {
@@ -288,69 +300,56 @@ struct SleepCardView: View {
     var healthStore: HKHealthStore? = nil
 
     @AppStorage("cardCollapsed_sleep") private var isCollapsed = false
+    @ObservedObject private var designSystem = DesignSystemStore.shared
     @State private var selectedSegment: SleepSegment?
-    @State private var scale: ChartTimeScale = .day
-    @State private var periodOffset: Int = 0
-    @State private var comparisonMode: PeriodComparisonMode = .off
-    @State private var explorerSummary: SleepPeriodComparisonSummary?
-    @State private var isExplorerLoading = false
+    @State private var explorer = PeriodExplorerState<SleepPeriodComparisonSummary>(scale: .day)
     @State private var selectedNightBucket: SleepNightStageBucket?
 
     private var isDefaultWindow: Bool {
-        scale == .day && periodOffset == 0 && comparisonMode == .off
-    }
-
-    private var resolvedWindow: ResolvedPeriodWindow {
-        ResolvedPeriodWindow.resolve(
-            scale: scale,
-            periodOffset: periodOffset,
-            comparison: comparisonMode
-        )
+        explorer.isDefaultWindow(scale: .day)
     }
 
     private var queryTaskKey: String {
-        "\(scale.rawValue)|\(periodOffset)|\(comparisonMode.rawValue)|\(isAuthorized)"
+        explorer.taskKey(authorized: isAuthorized)
     }
 
     private var activeDaySummary: Sleep24hSummary? {
         if isDefaultWindow {
             return summary
         }
-        if scale == .day {
-            return explorerSummary?.daySummary
+        if explorer.scale == .day {
+            return explorer.summary?.daySummary
         }
         return nil
     }
 
     var body: some View {
-        let window = explorerSummary?.window ?? resolvedWindow
+        let window = explorer.summary?.window ?? explorer.resolvedWindow
 
         CollapsibleCard(isCollapsed: $isCollapsed, accessibilityTitle: "Sleep") {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Image(systemName: "bed.double.fill")
-                        .font(.subheadline)
-                        .foregroundColor(AppTheme.Colors.sleepCore)
-                    Text("Sleep")
-                        .font(.system(.headline, design: .rounded))
-                        .foregroundColor(.primary)
-                }
-
-                Text(subtitleText(window: window))
-                    .font(.caption)
-                    .foregroundColor(selectedSegment?.stage.color ?? .secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-            }
+            DesignCardHeader(
+                title: "Sleep",
+                subtitle: subtitleText(window: window)
+            )
         } headerTrailing: {
-            if let headerDur = headerDurationSeconds, headerDur > 0 {
-                Text(Sleep24hSummary.formatDuration(headerDur))
-                    .font(.system(.title3, design: .rounded).weight(.bold))
-                    .foregroundColor(selectedSegment?.stage.color ?? AppTheme.Colors.sleepCore)
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
-                    .padding(.top, 1)
+            HStack(spacing: 6) {
+                if let score = activeSleepScore {
+                    let tier = ReadinessTier.forScore(score)
+                    DesignHeaderBadge(
+                        text: "\(score)",
+                        tint: tier.color,
+                        textColor: tier.textColor,
+                        alwaysPill: true
+                    )
+                    .accessibilityLabel("Sleep score \(score), \(tier.rawValue)")
+                }
+                if let headerDur = headerDurationSeconds, headerDur > 0 {
+                    DesignHeaderBadge(
+                        text: Sleep24hSummary.formatDuration(headerDur),
+                        tint: selectedSegment?.stage.color ?? AppTheme.Colors.sleepCore
+                    )
                     .animation(AppTheme.Animations.readoutUpdate, value: Int(headerDur.rounded()))
+                }
             }
         } content: {
             if !isAuthorized {
@@ -360,17 +359,19 @@ struct SleepCardView: View {
                     .padding(.vertical, 8)
             } else {
                 PeriodComparisonBar(
-                    scale: $scale,
-                    periodOffset: $periodOffset,
-                    comparisonMode: $comparisonMode,
+                    state: $explorer,
                     window: window,
                     accent: AppTheme.Colors.sleepCore,
                     deltaBadgeText: sleepDeltaBadgeText(window: window),
                     deltaBadgeColor: sleepDeltaBadgeColor
                 )
 
-                if scale == .day {
+                if explorer.scale == .day {
                     if let dayData = activeDaySummary, !dayData.segments.isEmpty {
+                        if let score = dayData.sleepScore {
+                            sleepScoreBanner(score: score, dayData: dayData)
+                        }
+
                         sleepHypnogramChart(dayData)
                             .frame(height: 175)
 
@@ -395,98 +396,61 @@ struct SleepCardView: View {
                                 .font(.caption2)
                                 .foregroundColor(.secondary.opacity(0.85))
                         }
-                    } else if isLoading || isExplorerLoading {
-                        HStack {
-                            Spacer()
-                            ProgressView()
-                                .padding(.vertical, 48)
-                            Spacer()
-                        }
+                    } else if isLoading || explorer.isLoading {
+                        PeriodCardLoadingPlaceholder()
                     } else {
-                        Text("No sleep recorded for \(window.primaryLabel.lowercased()).")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 36)
+                        PeriodCardEmptyPlaceholder("No sleep recorded for \(window.primaryLabel.lowercased()).")
                     }
-                } else if let explorer = explorerSummary, explorer.hasAnyData {
-                    sleepMultiScaleChart(explorer)
+                } else if let periodData = explorer.summary, periodData.hasAnyData {
+                    sleepMultiScaleChart(periodData)
                         .frame(height: 185)
 
                     HStack(spacing: 8) {
-                        stageChip(.deep, seconds: selectedNightBucket.map { $0.deepHours * 3600 } ?? explorer.averageDeepSeconds)
-                        stageChip(.core, seconds: selectedNightBucket.map { $0.coreHours * 3600 } ?? explorer.averageCoreSeconds)
-                        stageChip(.rem, seconds: selectedNightBucket.map { $0.remHours * 3600 } ?? explorer.averageRemSeconds)
-                        stageChip(.awake, seconds: selectedNightBucket.map { $0.awakeHours * 3600 } ?? explorer.averageAwakeSeconds)
+                        stageChip(.deep, seconds: selectedNightBucket.map { $0.deepHours * 3600 } ?? periodData.averageDeepSeconds)
+                        stageChip(.core, seconds: selectedNightBucket.map { $0.coreHours * 3600 } ?? periodData.averageCoreSeconds)
+                        stageChip(.rem, seconds: selectedNightBucket.map { $0.remHours * 3600 } ?? periodData.averageRemSeconds)
+                        stageChip(.awake, seconds: selectedNightBucket.map { $0.awakeHours * 3600 } ?? periodData.averageAwakeSeconds)
                     }
 
                     HStack(spacing: 10) {
                         if window.hasComparison, let compShort = window.comparisonShortLabel {
-                            HStack(spacing: 4) {
-                                HStack(spacing: 2) {
-                                    Capsule().fill(AppTheme.Colors.teal).frame(width: 5, height: 2)
-                                    Capsule().fill(AppTheme.Colors.teal).frame(width: 5, height: 2)
-                                }
-                                Text("vs \(compShort)")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundColor(.secondary)
-                            }
-                        } else if let avgSec = explorer.averageAsleepSeconds {
+                            VitalsLegendChip(color: AppTheme.Colors.teal, label: "vs \(compShort)", style: .dashed)
+                        } else if let avgSec = periodData.averageAsleepSeconds {
                             Text("Avg asleep \(Sleep24hSummary.formatDuration(avgSec))")
                                 .font(.caption2.weight(.medium))
                                 .foregroundColor(.secondary)
                                 .monospacedDigit()
                         }
                         Spacer()
-                        Text(sleepExplorerFooterLabel(explorer: explorer, window: window))
+                        Text(sleepExplorerFooterLabel(explorer: periodData, window: window))
                             .font(.caption2)
                             .foregroundColor(.secondary.opacity(0.85))
                             .monospacedDigit()
                             .lineLimit(1)
                     }
-                } else if isExplorerLoading || isLoading {
-                    HStack {
-                        Spacer()
-                        ProgressView()
-                            .padding(.vertical, 48)
-                        Spacer()
-                    }
+                } else if explorer.isLoading || isLoading {
+                    PeriodCardLoadingPlaceholder()
                 } else {
-                    Text("No sleep recorded in \(window.primaryLabel.lowercased()).")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 36)
+                    PeriodCardEmptyPlaceholder("No sleep recorded in \(window.primaryLabel.lowercased()).")
                 }
             }
         }
-        .onChange(of: queryTaskKey) {
-            selectedSegment = nil
-            selectedNightBucket = nil
-        }
-        .task(id: queryTaskKey) {
-            guard isAuthorized, !isDefaultWindow,
-                  let vitalsStore, let healthStore else {
-                explorerSummary = nil
-                isExplorerLoading = false
-                return
+        .periodExplorerTask(
+            id: queryTaskKey,
+            isEnabled: isAuthorized && !isDefaultWindow && vitalsStore != nil && healthStore != nil,
+            state: $explorer,
+            onResetSelection: {
+                selectedSegment = nil
+                selectedNightBucket = nil
             }
-            isExplorerLoading = true
-            let win = resolvedWindow
-            let loaded = await vitalsStore.loadSleepComparison(
-                healthStore: healthStore,
-                window: win
-            )
-            guard !Task.isCancelled else { return }
-            withAnimation(AppTheme.Animations.chartUpdate) {
-                explorerSummary = loaded
-                isExplorerLoading = false
-            }
+        ) { win in
+            guard let vitalsStore, let healthStore else { return nil }
+            return await vitalsStore.loadSleepComparison(healthStore: healthStore, window: win)
         }
     }
 
     private var headerDurationSeconds: TimeInterval? {
-        if scale == .day {
+        if explorer.scale == .day {
             if let seg = selectedSegment {
                 return seg.duration
             }
@@ -495,11 +459,11 @@ struct SleepCardView: View {
         if let night = selectedNightBucket, night.asleepHours > 0 {
             return night.asleepHours * 3600.0
         }
-        return explorerSummary?.averageAsleepSeconds
+        return explorer.summary?.averageAsleepSeconds
     }
 
     private func sleepDeltaBadgeText(window: ResolvedPeriodWindow) -> String? {
-        guard !isDefaultWindow, let deltaSec = explorerSummary?.deltaAsleepSeconds else { return nil }
+        guard !isDefaultWindow, let deltaSec = explorer.summary?.deltaAsleepSeconds else { return nil }
         let mins = Int((deltaSec / 60.0).rounded())
         let absMins = abs(mins)
         let dur: String
@@ -519,7 +483,7 @@ struct SleepCardView: View {
     }
 
     private var sleepDeltaBadgeColor: Color {
-        guard !isDefaultWindow, let deltaSec = explorerSummary?.deltaAsleepSeconds else { return .secondary }
+        guard !isDefaultWindow, let deltaSec = explorer.summary?.deltaAsleepSeconds else { return .secondary }
         if abs(deltaSec) < 10 * 60 { return .secondary }
         return deltaSec > 0 ? AppTheme.Colors.emerald : AppTheme.Colors.coral
     }
@@ -529,28 +493,28 @@ struct SleepCardView: View {
         window: ResolvedPeriodWindow
     ) -> String {
         guard let night = selectedNightBucket else { return "Hold & drag" }
-        let tol: TimeInterval = window.scale == .year ? 20 * 86_400 : 18 * 3600
+        let tol = MultiScaleComparisonLineChart.matchTolerance(for: window.scale)
         if window.hasComparison,
            let comp = explorer.nearestComparison(to: night.plotDate, maxDistance: tol) {
             let cDate = MultiScaleComparisonLineChart.formatPointDate(comp.originalDate, scale: window.scale)
             return "\(cDate): \(Sleep24hSummary.formatDuration(comp.value * 3600))"
         }
-        if scale == .year {
+        if self.explorer.scale == .year {
             return "\(night.recordedNights) night\(night.recordedNights == 1 ? "" : "s")"
         }
         return "Asleep"
     }
 
     private func subtitleText(window: ResolvedPeriodWindow) -> String {
-        if scale == .day {
+        if explorer.scale == .day {
             if let seg = selectedSegment {
                 let startStr = seg.start.formatted(date: .omitted, time: .shortened)
                 let endStr = seg.end.formatted(date: .omitted, time: .shortened)
                 return "\(seg.stage.label) · \(startStr) – \(endStr)"
             }
             if window.hasComparison,
-               let pSec = explorerSummary?.averageAsleepSeconds,
-               let cSec = explorerSummary?.comparisonAverageAsleepSeconds,
+               let pSec = explorer.summary?.averageAsleepSeconds,
+               let cSec = explorer.summary?.comparisonAverageAsleepSeconds,
                let compShort = window.comparisonShortLabel {
                 return "\(Sleep24hSummary.formatDuration(pSec)) vs \(Sleep24hSummary.formatDuration(cSec)) (\(compShort))"
             }
@@ -564,15 +528,15 @@ struct SleepCardView: View {
 
         if let night = selectedNightBucket {
             let dStr = MultiScaleComparisonLineChart.formatPointDate(night.date, scale: window.scale)
-            return "\(dStr) · \(scale == .year ? "Avg nightly sleep" : "Sleep stages")"
+            return "\(dStr) · \(explorer.scale == .year ? "Avg nightly sleep" : "Sleep stages")"
         }
         if window.hasComparison,
-           let pSec = explorerSummary?.averageAsleepSeconds,
-           let cSec = explorerSummary?.comparisonAverageAsleepSeconds,
+           let pSec = explorer.summary?.averageAsleepSeconds,
+           let cSec = explorer.summary?.comparisonAverageAsleepSeconds,
            let compShort = window.comparisonShortLabel {
             return "Avg \(Sleep24hSummary.formatDuration(pSec)) vs \(Sleep24hSummary.formatDuration(cSec)) (\(compShort))"
         }
-        if let pSec = explorerSummary?.averageAsleepSeconds {
+        if let pSec = explorer.summary?.averageAsleepSeconds {
             return "\(window.primaryLabel) · Avg \(Sleep24hSummary.formatDuration(pSec))/night"
         }
         return window.primaryLabel
@@ -630,25 +594,10 @@ struct SleepCardView: View {
                 }
             }
 
-            if data.comparisonPoints.count >= 2 {
-                ForEach(data.comparisonPoints) { compPt in
-                    LineMark(
-                        x: .value("Date", compPt.date),
-                        y: .value("Comparison", compPt.value),
-                        series: .value("Overlay", "Comp")
-                    )
-                    .foregroundStyle(AppTheme.Colors.teal.opacity(0.85))
-                    .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round, dash: [5, 4]))
-                    .interpolationMethod(.catmullRom)
-                }
-            } else if data.comparisonPoints.count == 1, let only = data.comparisonPoints.first {
-                PointMark(
-                    x: .value("Date", only.date),
-                    y: .value("Comparison", only.value)
-                )
-                .foregroundStyle(AppTheme.Colors.teal)
-                .symbolSize(36)
-            }
+            MultiScaleComparisonLineChart.comparisonOverlayMarks(
+                points: data.comparisonPoints,
+                tint: AppTheme.Colors.teal
+            )
 
             if !data.window.hasComparison, let avgSec = data.averageAsleepSeconds, avgSec > 0 {
                 RuleMark(y: .value("Avg", avgSec / 3600.0))
@@ -668,18 +617,7 @@ struct SleepCardView: View {
             MultiScaleComparisonLineChart.multiScaleXAxis(scale: data.window.scale)
         }
         .chartYAxis {
-            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: AppTheme.Layout.gridStroke)
-                    .foregroundStyle(AppTheme.Colors.gridLine)
-                AxisValueLabel {
-                    if let hrs = value.as(Double.self) {
-                        Text("\(Int(hrs.rounded()))h")
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                    }
-                }
-            }
+            MultiScaleComparisonLineChart.trailingYAxis { (hrs: Double) in "\(Int(hrs.rounded()))h" }
         }
         .chartLegend(.hidden)
         .chartOverlay { proxy in
@@ -732,7 +670,7 @@ struct SleepCardView: View {
                 AxisValueLabel(anchor: .top) {
                     if let date = value.as(Date.self) {
                         Text(date.formatted(date: .omitted, time: .shortened))
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .font(.system(size: 10, weight: .medium, design: AppTheme.Typography.fontDesign))
                             .foregroundColor(.secondary)
                     }
                 }
@@ -745,7 +683,7 @@ struct SleepCardView: View {
                 AxisValueLabel {
                     if let label = value.as(String.self) {
                         Text(label)
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .font(.system(size: 10, weight: .semibold, design: AppTheme.Typography.fontDesign))
                             .foregroundColor(.secondary)
                     }
                 }
@@ -773,6 +711,88 @@ struct SleepCardView: View {
         .disableChartAxisAnimations()
     }
 
+    private var activeSleepScore: Int? {
+        if explorer.scale == .day {
+            return activeDaySummary?.sleepScore
+        }
+        if let bucket = selectedNightBucket {
+            return bucket.sleepScore
+        }
+        if let periodData = explorer.summary {
+            return periodData.averageSleepScore
+        }
+        return summary?.sleepScore
+    }
+
+    private func sleepScoreBanner(score: Int, dayData: Sleep24hSummary) -> some View {
+        let tier = ReadinessTier.forScore(score)
+        let isTerminal = designSystem.activeDesign == .archivalTerminal
+        let isBotanical = designSystem.activeDesign == .botanicalJournal
+        let durationStr = Sleep24hSummary.formatDuration(dayData.totalAsleepSeconds)
+        var detailParts: [String] = []
+        if let eff = dayData.efficiency {
+            detailParts.append("\(Int((eff * 100).rounded()))% efficiency")
+        }
+        if let rest = dayData.restorativeShare {
+            detailParts.append("\(Int((rest * 100).rounded()))% deep+REM")
+        }
+        let detailText = detailParts.joined(separator: " · ")
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(isTerminal ? "SLEEP SCORE" : (isBotanical ? "Sleep Score" : "SLEEP SCORE"))
+                    .font(
+                        isBotanical
+                            ? .system(size: 13, weight: .semibold, design: .serif)
+                            : .system(size: 10.5, weight: .semibold, design: isTerminal ? .monospaced : .default)
+                    )
+                    .tracking(isBotanical ? 0 : 0.9)
+                    .foregroundColor(AppTheme.Colors.inkSecondary)
+
+                Spacer(minLength: 4)
+
+                Text("\(score)")
+                    .font(AppTheme.Typography.numericFont(.title3, weight: .bold))
+                    .foregroundColor(AppTheme.Colors.inkPrimary)
+                    .monospacedDigit()
+                Text("/ 100")
+                    .font(.system(size: 11, weight: .medium, design: isTerminal ? .monospaced : .default))
+                    .foregroundColor(AppTheme.Colors.inkSecondary)
+                    .monospacedDigit()
+                Text(isTerminal ? tier.rawValue.uppercased() : tier.rawValue)
+                    .font(.system(size: 10.5, weight: .semibold, design: isTerminal ? .monospaced : .default))
+                    .foregroundColor(tier.textColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
+                            .fill(tier.color.opacity(0.14))
+                    )
+            }
+
+            DesignProgressBar(
+                progress: Double(score) / 100.0,
+                tint: tier.color,
+                height: 5,
+                segmentCount: 16
+            )
+
+            if !detailText.isEmpty {
+                Text(detailText)
+                    .font(
+                        isBotanical
+                            ? .system(size: 11, weight: .regular, design: .serif).italic()
+                            : .system(size: 10.5, weight: .medium, design: isTerminal ? .monospaced : .default)
+                    )
+                    .foregroundColor(AppTheme.Colors.inkSecondary)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .designCardInset()
+    }
+
     private func stageDistributionBar(_ shares: [SleepStageShare]) -> some View {
         GeometryReader { geo in
             let spacingTotal = CGFloat(max(0, shares.count - 1)) * 2
@@ -791,31 +811,29 @@ struct SleepCardView: View {
     }
 
     private func stageChip(_ stage: SleepStageKind, seconds: TimeInterval) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let durationText = seconds > 0 ? Sleep24hSummary.formatDuration(seconds) : "recent"
+        return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 Circle()
                     .fill(stage.color)
                     .frame(width: 6, height: 6)
                 Text(stage.label)
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .font(.system(size: 10, weight: .semibold, design: AppTheme.Typography.fontDesign))
                     .foregroundColor(.secondary)
             }
             Text(seconds > 0 ? Sleep24hSummary.formatDuration(seconds) : "—")
-                .font(.system(size: 12, weight: .bold, design: .rounded))
-                .foregroundColor(.primary)
+                .font(AppTheme.Typography.numericFont(size: 12, weight: .bold))
+                .foregroundColor(AppTheme.Colors.inkPrimary)
                 .monospacedDigit()
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: AppTheme.Layout.chipCornerRadius, style: .continuous)
-                .fill(AppTheme.Colors.insetSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: AppTheme.Layout.chipCornerRadius, style: .continuous)
-                .strokeBorder(stage.color.opacity(0.14), lineWidth: 1)
+        .designCardInset(
+            cornerRadius: AppTheme.Layout.chipCornerRadius,
+            borderColor: stage.color.opacity(0.14)
         )
     }
 }

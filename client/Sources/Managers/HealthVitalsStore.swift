@@ -3,54 +3,85 @@ import HealthKit
 import SwiftUI
 import UIKit
 
-/// Ensures cancelled `HealthVitalsStore` tasks immediately call `healthStore.stop(query)`
-/// and resume their `CheckedContinuation` exactly once without leaking HealthKit IPC work.
-private final class StoppableHKQueryGate<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private let healthStore: HKHealthStore
-    private var query: HKQuery?
-    private var continuation: CheckedContinuation<Value, Error>?
-    private var isCancelled = false
-
-    init(healthStore: HKHealthStore) {
-        self.healthStore = healthStore
+extension HKSample {
+    /// Canonical Apple Watch source detection shared across workouts, sleep, and future channels.
+    nonisolated var isAppleWatchSource: Bool {
+        Self.isAppleWatchSource(
+            productType: sourceRevision.productType,
+            sourceName: sourceRevision.source.name
+        )
     }
 
-    func start(query: HKQuery, continuation: CheckedContinuation<Value, Error>) {
-        lock.lock()
-        if isCancelled {
-            lock.unlock()
-            continuation.resume(throwing: CancellationError())
-            return
+    nonisolated static func isAppleWatchSource(productType: String?, sourceName: String) -> Bool {
+        if let productType, productType.hasPrefix("Watch") {
+            return true
         }
-        self.query = query
-        self.continuation = continuation
-        lock.unlock()
-        healthStore.execute(query)
+        return sourceName.localizedCaseInsensitiveContains("watch")
+    }
+}
+
+/// Explicit HealthKit unit and boundary-conversion catalog.
+///
+/// HealthKit `.percent()` quantities always return `0.0...1.0` fractions, and length quantities
+/// convert natively via `.meterUnit(with: .centi)`. Applying `boundaryScale` strictly once at
+/// the HealthKit ingestion boundary eliminates downstream magnitude-guessing heuristics
+/// (`<= 1.0 ? * 100` / `< 3.0 ? * 100`) that amplified genuine small percentages like `0.8%`
+/// walking asymmetry into `80%`.
+struct HealthKitMetricDescriptor: Sendable {
+    let identifier: HKQuantityTypeIdentifier
+    let unit: HKUnit
+    let boundaryScale: Double
+
+    init(identifier: HKQuantityTypeIdentifier, unit: HKUnit, boundaryScale: Double = 1.0) {
+        self.identifier = identifier
+        self.unit = unit
+        self.boundaryScale = boundaryScale
     }
 
-    func finish(_ result: Result<Value, Error>) {
-        lock.lock()
-        let cont = continuation
-        continuation = nil
-        query = nil
-        lock.unlock()
-        cont?.resume(with: result)
+    nonisolated func convert(quantity: HKQuantity) -> Double? {
+        guard quantity.is(compatibleWith: unit) else { return nil }
+        let raw = quantity.doubleValue(for: unit)
+        guard raw.isFinite else { return nil }
+        return raw * boundaryScale
     }
 
-    func cancel() {
-        lock.lock()
-        isCancelled = true
-        let activeQuery = query
-        let cont = continuation
-        query = nil
-        continuation = nil
-        lock.unlock()
-        if let activeQuery {
-            healthStore.stop(activeQuery)
-        }
-        cont?.resume(throwing: CancellationError())
+    nonisolated func convertRawValue(_ raw: Double) -> Double {
+        raw * boundaryScale
     }
+
+    static let oxygenSaturationPercent = HealthKitMetricDescriptor(
+        identifier: .oxygenSaturation,
+        unit: .percent(),
+        boundaryScale: 100.0
+    )
+    static let bodyFatPercent = HealthKitMetricDescriptor(
+        identifier: .bodyFatPercentage,
+        unit: .percent(),
+        boundaryScale: 100.0
+    )
+    static let walkingSpeedMps = HealthKitMetricDescriptor(
+        identifier: .walkingSpeed,
+        unit: HKUnit.meter().unitDivided(by: .second())
+    )
+    static let walkingStepLengthCm = HealthKitMetricDescriptor(
+        identifier: .walkingStepLength,
+        unit: .meterUnit(with: .centi)
+    )
+    static let walkingAsymmetryPercent = HealthKitMetricDescriptor(
+        identifier: .walkingAsymmetryPercentage,
+        unit: .percent(),
+        boundaryScale: 100.0
+    )
+    static let walkingDoubleSupportPercent = HealthKitMetricDescriptor(
+        identifier: .walkingDoubleSupportPercentage,
+        unit: .percent(),
+        boundaryScale: 100.0
+    )
+    static let appleWalkingSteadinessPercent = HealthKitMetricDescriptor(
+        identifier: .appleWalkingSteadiness,
+        unit: .percent(),
+        boundaryScale: 100.0
+    )
 }
 
 struct TimedQuantitySample: Equatable, Sendable {
@@ -58,14 +89,28 @@ struct TimedQuantitySample: Equatable, Sendable {
     let value: Double
 }
 
+struct BloodPressureReading: Equatable, Sendable, Codable {
+    let systolic: Double
+    let diastolic: Double
+}
+
+struct SleepNightlyTotal: Equatable, Sendable, Codable {
+    let date: Date
+    let asleepHours: Double
+}
+
 struct HealthVitalsSnapshot: Equatable, Sendable, Codable {
     let heartRate: HeartRate24hSummary
     let sleep: Sleep24hSummary
+    let recent7dSleep: [SleepNightlyTotal]
     let readiness: ReadinessSummary
     let energy: Energy7dSummary
     let cardioFitness: CardioFitness30dSummary
     let overnightVitals: OvernightVitals7dSummary
     let gait: GaitBiomechanics30dSummary
+    let chronologicalAgeYears: Double?
+    let biologicalSexRawValue: Int?
+    let latestBloodPressure: BloodPressureReading?
 
     /// Builds all vitals card summaries from one deduplicated set of HealthKit samples so
     /// Heart Rate, Sleep, Overnight Vitals, Readiness, Energy, Cardio Fitness, and Gait
@@ -76,12 +121,14 @@ struct HealthVitalsSnapshot: Equatable, Sendable, Codable {
         rhr14d: [TimedQuantitySample],
         hrv14d: [TimedQuantitySample],
         sleep36h: [RawSleepSample],
+        sleep7d: [RawSleepSample] = [],
         wristTemp14d: [TimedQuantitySample],
         respiratoryRate14d: [TimedQuantitySample] = [],
         bloodOxygen14d: [TimedQuantitySample] = [],
         breathingDisturbances14d: [TimedQuantitySample] = [],
         dailyBasal7d: [Date: Double] = [:],
         dailyActive7d: [Date: Double] = [:],
+        dailySteps7d: [Date: Double] = [:],
         vo2Max30d: [TimedQuantitySample] = [],
         heartRateRecovery30d: [TimedQuantitySample] = [],
         walkingHeartRate30d: [TimedQuantitySample] = [],
@@ -91,6 +138,9 @@ struct HealthVitalsSnapshot: Equatable, Sendable, Codable {
         doubleSupport30d: [TimedQuantitySample] = [],
         steadiness30d: [TimedQuantitySample] = [],
         detectedBodyProfile: DetectedBodyProfile = .empty,
+        chronologicalAgeYears: Double? = nil,
+        biologicalSexRawValue: Int? = nil,
+        latestBloodPressure: BloodPressureReading? = nil,
         windowEnd: Date
     ) -> HealthVitalsSnapshot {
         let start24h = windowEnd.addingTimeInterval(-24 * 60 * 60)
@@ -129,6 +179,58 @@ struct HealthVitalsSnapshot: Equatable, Sendable, Codable {
         )
 
         let sleepHours: Double? = sleepSummary.totalAsleepSeconds > 0 ? sleepSummary.totalAsleepHours : nil
+
+        // Compute real last-7-days average readiness factor scores for radar baseline underlay.
+        let start7d = windowEnd.addingTimeInterval(-7 * 24 * 60 * 60)
+        let hrv7dAvg = mean(hrv14d.filter { $0.date >= start7d }.map(\.value))
+        let rhr7dAvg = mean(rhr14d.filter { $0.date >= start7d }.map(\.value))
+        let temp7dAvg = mean(wristTemp14d.filter { $0.date >= start7d }.map(\.value))
+        var nightlyHours: [Double] = []
+        var nightlyTotals: [SleepNightlyTotal] = []
+        var nightlyRestorative: [Double] = []
+        var nightlyEfficiency: [Double] = []
+        if !sleep7d.isEmpty {
+            let calendar = Calendar.current
+            for dayOffset in (0..<7).reversed() {
+                let dayEnd = calendar.date(byAdding: .day, value: -dayOffset, to: windowEnd)
+                    ?? windowEnd.addingTimeInterval(Double(-dayOffset) * 24 * 60 * 60)
+                let dayStart = dayEnd.addingTimeInterval(-36 * 60 * 60)
+                let daySamples = sleep7d.filter { $0.endDate >= dayStart && $0.startDate <= dayEnd }
+                let daySummary = Sleep24hSummary.build(samples: daySamples, windowEnd: dayEnd)
+                if daySummary.totalAsleepSeconds > 0 {
+                    nightlyHours.append(daySummary.totalAsleepHours)
+                    nightlyTotals.append(SleepNightlyTotal(date: dayEnd, asleepHours: daySummary.totalAsleepHours))
+                    if let share = daySummary.restorativeShare {
+                        nightlyRestorative.append(share)
+                    }
+                    if let eff = daySummary.efficiency {
+                        nightlyEfficiency.append(eff)
+                    }
+                }
+            }
+        }
+        let sleep7dAvgHours = mean(nightlyHours)
+        let sleep7dAvgRestorative = mean(nightlyRestorative)
+        let sleep7dAvgEfficiency = mean(nightlyEfficiency)
+        let avg7dSummary = ReadinessSummary.build(
+            hrvToday: hrv7dAvg,
+            hrvBaseline14d: hrvBaseline,
+            rhrToday: rhr7dAvg,
+            rhrBaseline14d: rhrBaseline,
+            sleepHours24h: sleep7dAvgHours,
+            restorativeSleepShare: sleep7dAvgRestorative,
+            sleepEfficiency: sleep7dAvgEfficiency,
+            wristTempTodayC: temp7dAvg,
+            wristTempBaseline14dC: tempBaseline
+        )
+        var sevenDayMap: [String: Double] = [:]
+        for factor in avg7dSummary.factors where factor.score.isFinite {
+            sevenDayMap[factor.id] = factor.score
+        }
+        if let overall7d = avg7dSummary.score {
+            sevenDayMap["overall"] = Double(overall7d)
+        }
+
         let readinessSummary = ReadinessSummary.build(
             hrvToday: hrvToday,
             hrvBaseline14d: hrvBaseline,
@@ -136,13 +238,16 @@ struct HealthVitalsSnapshot: Equatable, Sendable, Codable {
             rhrBaseline14d: rhrBaseline,
             sleepHours24h: sleepHours,
             restorativeSleepShare: sleepSummary.restorativeShare,
+            sleepEfficiency: sleepSummary.efficiency,
             wristTempTodayC: tempToday,
-            wristTempBaseline14dC: tempBaseline
+            wristTempBaseline14dC: tempBaseline,
+            sevenDayFactorScores: sevenDayMap.isEmpty ? nil : sevenDayMap
         )
 
         let energySummary = Energy7dSummary.build(
             dailyBasal: dailyBasal7d,
             dailyActive: dailyActive7d,
+            dailySteps: dailySteps7d,
             now: windowEnd
         )
 
@@ -174,11 +279,15 @@ struct HealthVitalsSnapshot: Equatable, Sendable, Codable {
         return HealthVitalsSnapshot(
             heartRate: heartRateSummary,
             sleep: sleepSummary,
+            recent7dSleep: nightlyTotals,
             readiness: readinessSummary,
             energy: energySummary,
             cardioFitness: cardioFitnessSummary,
             overnightVitals: overnightVitalsSummary,
-            gait: gaitSummary
+            gait: gaitSummary,
+            chronologicalAgeYears: chronologicalAgeYears,
+            biologicalSexRawValue: biologicalSexRawValue,
+            latestBloodPressure: latestBloodPressure
         )
     }
 
@@ -193,10 +302,10 @@ struct HealthVitalsSnapshot: Equatable, Sendable, Codable {
 /// Uses `NSFileProtectionComplete` (matching HealthKit's own device-lock encryption) and
 /// expires snapshots older than 48 hours so cold launches never flash stale multi-day charts.
 struct VitalsSnapshotCache: Sendable {
-    private static let writeQueue = DispatchQueue(label: "la.tsel.ownsoma.vitalscache", qos: .utility)
+    private static let writeQueue = DispatchQueue(label: "com.ownsoma.canary.vitalscache", qos: .utility)
 
     private struct Envelope: Codable {
-        static let currentSchemaVersion = 12
+        static let currentSchemaVersion = 14
         let schemaVersion: Int
         let cachedAt: Date
         let snapshot: HealthVitalsSnapshot
@@ -258,11 +367,15 @@ struct VitalsSnapshotCache: Sendable {
 final class HealthVitalsStore: ObservableObject {
     @Published private(set) var heartRate: HeartRate24hSummary?
     @Published private(set) var sleep: Sleep24hSummary?
+    @Published private(set) var recent7dSleep: [SleepNightlyTotal] = []
     @Published private(set) var readiness: ReadinessSummary?
     @Published private(set) var energy: Energy7dSummary?
     @Published private(set) var cardioFitness: CardioFitness30dSummary?
     @Published private(set) var overnightVitals: OvernightVitals7dSummary?
     @Published private(set) var gait: GaitBiomechanics30dSummary?
+    @Published private(set) var chronologicalAgeYears: Double?
+    @Published private(set) var biologicalSex: HKBiologicalSex?
+    @Published private(set) var latestBloodPressure: (systolic: Double, diastolic: Double)?
     @Published private(set) var isLoading = false
 
     private let cache: VitalsSnapshotCache
@@ -289,12 +402,200 @@ final class HealthVitalsStore: ObservableObject {
         if let cached = cache.load() {
             self.heartRate = cached.heartRate
             self.sleep = cached.sleep
+            self.recent7dSleep = cached.recent7dSleep
             self.readiness = cached.readiness
             self.energy = cached.energy
             self.cardioFitness = cached.cardioFitness
             self.overnightVitals = cached.overnightVitals
             self.gait = cached.gait
+            self.chronologicalAgeYears = cached.chronologicalAgeYears
+            self.biologicalSex = cached.biologicalSexRawValue.flatMap { HKBiologicalSex(rawValue: $0) }
+            self.latestBloodPressure = cached.latestBloodPressure.map { ($0.systolic, $0.diastolic) }
         }
+    }
+
+    internal nonisolated static func readChronologicalAgeYears(from healthStore: HKHealthStore, now: Date = Date()) -> Double? {
+        guard let dobComponents = try? healthStore.dateOfBirthComponents() else {
+            return nil
+        }
+        return chronologicalAgeYears(from: dobComponents, now: now)
+    }
+
+    internal nonisolated static func chronologicalAgeYears(from dobComponents: DateComponents, now: Date = Date()) -> Double? {
+        guard dobComponents.year != nil else { return nil }
+        let sourceCalendar = dobComponents.calendar ?? Calendar(identifier: .gregorian)
+        guard dobComponents.isValidDate(in: sourceCalendar),
+              let birthDate = sourceCalendar.date(from: dobComponents) else {
+            return nil
+        }
+        let years = now.timeIntervalSince(birthDate) / (365.2425 * 86_400.0)
+        guard years.isFinite, (10.0...120.0).contains(years) else { return nil }
+        return (years * 100.0).rounded() / 100.0
+    }
+
+    internal nonisolated static func readSyncCharacteristics(
+        from healthStore: HKHealthStore,
+        now: Date = Date()
+    ) -> [String: String] {
+        let dobComponents = try? healthStore.dateOfBirthComponents()
+        let bioSex = Self.readBiologicalSex(from: healthStore)
+        return syncCharacteristics(
+            dobComponents: dobComponents,
+            biologicalSex: bioSex,
+            heightCm: nil,
+            deviceTimeZoneIdentifier: TimeZone.current.identifier,
+            now: now
+        )
+    }
+
+    /// Reads Apple Health DOB, biological sex, latest height sample (in cm, bounded `50.0...260.0`),
+    /// and the device's live IANA timezone identifier for sync upload. If HealthKit is locked or no
+    /// valid height sample exists, `"height_cm"` is omitted rather than sending an empty or zero value.
+    internal nonisolated static func readSyncCharacteristicsAsync(
+        from healthStore: HKHealthStore,
+        now: Date = Date()
+    ) async -> [String: String] {
+        let dobComponents = try? healthStore.dateOfBirthComponents()
+        let bioSex = Self.readBiologicalSex(from: healthStore)
+        let latestHeightCm = await Self.queryLatestQuantityValue(
+            healthStore: healthStore,
+            identifier: .height,
+            unit: .meterUnit(with: .centi)
+        )
+        return syncCharacteristics(
+            dobComponents: dobComponents,
+            biologicalSex: bioSex,
+            heightCm: latestHeightCm,
+            deviceTimeZoneIdentifier: TimeZone.current.identifier,
+            now: now
+        )
+    }
+
+    /// Maps Apple Health DOB components, biological sex, optional latest height (cm), and optional
+    /// device IANA timezone into canonical server keys (`date_of_birth` in Gregorian `YYYY-MM-DD`,
+    /// `birth_year`, `biological_sex`, `height_cm`, `device_timezone`), preserving calendar date
+    /// without UTC timezone shift, converting non-Gregorian calendars safely, and omitting invalid/nil values.
+    internal nonisolated static func syncCharacteristics(
+        dobComponents: DateComponents?,
+        biologicalSex: HKBiologicalSex?,
+        heightCm: Double? = nil,
+        deviceTimeZoneIdentifier: String? = nil,
+        now: Date = Date()
+    ) -> [String: String] {
+        var out: [String: String] = [:]
+        let posix = Locale(identifier: "en_US_POSIX")
+        var utcGregorian = Calendar(identifier: .gregorian)
+        utcGregorian.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let currentYear = utcGregorian.component(.year, from: now)
+
+        if let dob = dobComponents, dob.year != nil {
+            let gregorianYear: Int?
+            let gregorianMonth: Int?
+            let gregorianDay: Int?
+
+            if dob.calendar == nil || dob.calendar?.identifier == .gregorian {
+                gregorianYear = dob.year
+                gregorianMonth = dob.month
+                gregorianDay = dob.day
+            } else if let sourceCal = dob.calendar {
+                let hasMonthAndDay = (dob.month != nil && dob.day != nil)
+                let isYearOnly = (dob.month == nil && dob.day == nil)
+                if hasMonthAndDay || isYearOnly {
+                    // Use local noon to avoid midnight/DST boundary shifts when converting calendars,
+                    // then extract Gregorian Y/M/D in the same timezone so UTC+ users never shift -1 day.
+                    var noonComps = dob
+                    noonComps.hour = 12
+                    noonComps.minute = 0
+                    noonComps.second = 0
+                    if noonComps.isValidDate(in: sourceCal),
+                       let resolvedDate = sourceCal.date(from: noonComps) {
+                        var sameTzGregorian = Calendar(identifier: .gregorian)
+                        sameTzGregorian.timeZone = dob.timeZone ?? sourceCal.timeZone
+                        let parts = sameTzGregorian.dateComponents([.year, .month, .day], from: resolvedDate)
+                        gregorianYear = parts.year
+                        gregorianMonth = hasMonthAndDay ? parts.month : nil
+                        gregorianDay = hasMonthAndDay ? parts.day : nil
+                    } else {
+                        gregorianYear = nil
+                        gregorianMonth = nil
+                        gregorianDay = nil
+                    }
+                } else {
+                    gregorianYear = nil
+                    gregorianMonth = nil
+                    gregorianDay = nil
+                }
+            } else {
+                gregorianYear = nil
+                gregorianMonth = nil
+                gregorianDay = nil
+            }
+
+            if let year = gregorianYear, (1900...2100).contains(year), year <= currentYear {
+                if let month = gregorianMonth, let day = gregorianDay {
+                    if (1...12).contains(month), (1...31).contains(day) {
+                        var checkComps = DateComponents()
+                        checkComps.calendar = utcGregorian
+                        checkComps.timeZone = utcGregorian.timeZone
+                        checkComps.year = year
+                        checkComps.month = month
+                        checkComps.day = day
+                        if let resolvedUTC = utcGregorian.date(from: checkComps) {
+                            let roundTrip = utcGregorian.dateComponents([.year, .month, .day], from: resolvedUTC)
+                            let todayStart = utcGregorian.startOfDay(for: now)
+                            if roundTrip.year == year, roundTrip.month == month, roundTrip.day == day,
+                               resolvedUTC <= todayStart {
+                                out["date_of_birth"] = String(
+                                    format: "%04d-%02d-%02d",
+                                    locale: posix,
+                                    year,
+                                    month,
+                                    day
+                                )
+                                out["birth_year"] = String(year)
+                            }
+                        }
+                    }
+                } else if gregorianMonth == nil && gregorianDay == nil {
+                    out["birth_year"] = String(year)
+                }
+            }
+        }
+
+        if let sex = biologicalSex {
+            switch sex {
+            case .female:
+                out["biological_sex"] = "female"
+            case .male:
+                out["biological_sex"] = "male"
+            case .other:
+                out["biological_sex"] = "other"
+            case .notSet:
+                break
+            @unknown default:
+                break
+            }
+        }
+
+        if let h = heightCm, h.isFinite, (50.0...250.0).contains(h) {
+            out["height_cm"] = String(format: "%.1f", locale: posix, h)
+        }
+
+        if let rawTz = deviceTimeZoneIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTz.isEmpty,
+           TimeZone(identifier: rawTz) != nil {
+            out["device_timezone"] = rawTz
+        }
+
+        return out
+    }
+
+    private nonisolated static func readBiologicalSex(from healthStore: HKHealthStore) -> HKBiologicalSex? {
+        guard let bioSex = try? healthStore.biologicalSex().biologicalSex,
+              bioSex != .notSet else {
+            return nil
+        }
+        return bioSex
     }
 
     /// Coalesces overlapping lifecycle triggers (such as `.task` + `scenePhase == .active`
@@ -312,6 +613,13 @@ final class HealthVitalsStore: ObservableObject {
 
     func refresh(healthStore: HKHealthStore, isAuthorized: Bool) {
         guard isAuthorized, HKHealthStore.isHealthDataAvailable() else { return }
+
+        if let age = Self.readChronologicalAgeYears(from: healthStore) {
+            chronologicalAgeYears = age
+        }
+        if let sex = Self.readBiologicalSex(from: healthStore) {
+            biologicalSex = sex
+        }
 
         fetchTask?.cancel()
         let generation = fetchGuard.beginNext()
@@ -343,7 +651,7 @@ final class HealthVitalsStore: ObservableObject {
                 // Preserve any existing cached snapshot rather than wiping the UI with empty
                 // data if HealthKit is momentarily locked or returns a transient read error.
                 DataDonorLogger.shared.log(
-                    "Vitals refresh failed (preserving cached state): \(error.localizedDescription)",
+                    "Vitals refresh failed (preserving cached state) (\(DataDonorLogger.sanitizedErrorTag(error)))",
                     level: .debug)
             }
         }
@@ -352,12 +660,18 @@ final class HealthVitalsStore: ObservableObject {
     internal func apply(_ snapshot: HealthVitalsSnapshot, animated: Bool) {
         let heartChanged = (heartRate != snapshot.heartRate)
         let sleepChanged = (sleep != snapshot.sleep)
+        let recent7dSleepChanged = (recent7dSleep != snapshot.recent7dSleep)
         let readinessChanged = (readiness != snapshot.readiness)
         let energyChanged = (energy != snapshot.energy)
         let cardioChanged = (cardioFitness != snapshot.cardioFitness)
         let overnightChanged = (overnightVitals != snapshot.overnightVitals)
         let gaitChanged = (gait != snapshot.gait)
-        guard heartChanged || sleepChanged || readinessChanged || energyChanged || cardioChanged || overnightChanged || gaitChanged else { return }
+        let ageChanged = (chronologicalAgeYears != snapshot.chronologicalAgeYears)
+        let incomingSex = snapshot.biologicalSexRawValue.flatMap { HKBiologicalSex(rawValue: $0) }
+        let sexChanged = (biologicalSex != incomingSex)
+        let currentBP = latestBloodPressure.map { BloodPressureReading(systolic: $0.systolic, diastolic: $0.diastolic) }
+        let bpChanged = (currentBP != snapshot.latestBloodPressure)
+        guard heartChanged || sleepChanged || recent7dSleepChanged || readinessChanged || energyChanged || cardioChanged || overnightChanged || gaitChanged || ageChanged || sexChanged || bpChanged else { return }
 
         let updates = {
             self.explorerMetricCache.removeAll()
@@ -366,11 +680,15 @@ final class HealthVitalsStore: ObservableObject {
             self.explorerHeartRateCache.removeAll()
             if heartChanged { self.heartRate = snapshot.heartRate }
             if sleepChanged { self.sleep = snapshot.sleep }
+            if recent7dSleepChanged { self.recent7dSleep = snapshot.recent7dSleep }
             if readinessChanged { self.readiness = snapshot.readiness }
             if energyChanged { self.energy = snapshot.energy }
             if cardioChanged { self.cardioFitness = snapshot.cardioFitness }
             if overnightChanged { self.overnightVitals = snapshot.overnightVitals }
             if gaitChanged { self.gait = snapshot.gait }
+            if ageChanged { self.chronologicalAgeYears = snapshot.chronologicalAgeYears }
+            if sexChanged { self.biologicalSex = incomingSex }
+            if bpChanged { self.latestBloodPressure = snapshot.latestBloodPressure.map { ($0.systolic, $0.diastolic) } }
         }
 
         if animated {
@@ -392,7 +710,7 @@ final class HealthVitalsStore: ObservableObject {
 
     // MARK: - Deduplicated HealthKit Queries
 
-    private static func isDatabaseInaccessible(_ error: Error) -> Bool {
+    private nonisolated static func isDatabaseInaccessible(_ error: Error) -> Bool {
         if let hkError = error as? HKError, hkError.code == .errorDatabaseInaccessible {
             return true
         }
@@ -401,7 +719,7 @@ final class HealthVitalsStore: ObservableObject {
             nsError.code == HKError.Code.errorDatabaseInaccessible.rawValue
     }
 
-    private static func fetchAndCompute(healthStore: HKHealthStore) async throws -> HealthVitalsSnapshot {
+    private nonisolated static func fetchAndCompute(healthStore: HKHealthStore) async throws -> HealthVitalsSnapshot {
         let now = Date()
         let calendar = Calendar.current
         let todayStart = calendar.startOfDay(for: now)
@@ -416,10 +734,7 @@ final class HealthVitalsStore: ObservableObject {
         let msUnit = HKUnit.secondUnit(with: .milli)
         let celsiusUnit = HKUnit.degreeCelsius()
         let vo2Unit = HKUnit(from: "ml/(kg*min)")
-        let percentUnit = HKUnit.percent()
         let countUnit = HKUnit.count()
-        let meterUnit = HKUnit.meter()
-        let speedUnit = HKUnit.meter().unitDivided(by: .second())
 
         async let hr24h = queryQuantitySamples(
             healthStore: healthStore, identifier: .heartRate,
@@ -433,8 +748,9 @@ final class HealthVitalsStore: ObservableObject {
             healthStore: healthStore, identifier: .heartRateVariabilitySDNN,
             start: start14d, end: now, unit: msUnit
         )
-        async let sleep36h = querySleepSamples(
-            healthStore: healthStore, start: start36h, end: now
+        let sleep7dQueryStart = start7d.addingTimeInterval(-36 * 60 * 60)
+        async let sleep7d = querySleepSamples(
+            healthStore: healthStore, start: sleep7dQueryStart, end: now
         )
         async let workouts36h = queryWorkouts(
             healthStore: healthStore, start: start36h, end: now
@@ -447,20 +763,26 @@ final class HealthVitalsStore: ObservableObject {
             start: start14d, end: now, unit: bpmUnit
         )
         async let spo2_14d = queryOptionalQuantitySamples(
-            healthStore: healthStore, identifier: .oxygenSaturation,
-            start: start14d, end: now, unit: percentUnit
+            healthStore: healthStore,
+            descriptor: .oxygenSaturationPercent,
+            start: start14d,
+            end: now
         )
         async let breathing14d = queryBreathingDisturbanceSamples(
             healthStore: healthStore, start: start14d, end: now, unit: countUnit
         )
-        async let basal7d = queryDailyEnergy(
+        async let basal7d = queryDailyCumulativeSum(
             healthStore: healthStore, identifier: .basalEnergyBurned,
-            start: start7d, end: now
+            unit: .kilocalorie(), start: start7d, end: now
         )
-        async let active7d = queryDailyEnergy(
+        async let active7d = queryDailyCumulativeSum(
             healthStore: healthStore, identifier: .activeEnergyBurned,
-            start: start7d, end: now
+            unit: .kilocalorie(), start: start7d, end: now
         )
+        async let steps7d: [Date: Double] = (try? await queryDailyCumulativeSum(
+            healthStore: healthStore, identifier: .stepCount,
+            unit: countUnit, start: start7d, end: now
+        )) ?? [:]
         async let vo2_30d = queryOptionalQuantitySamples(
             healthStore: healthStore, identifier: .vo2Max,
             start: start30d, end: now, unit: vo2Unit
@@ -474,25 +796,36 @@ final class HealthVitalsStore: ObservableObject {
             start: start30d, end: now, unit: bpmUnit
         )
         async let walkSpeed30d = queryOptionalDailyDiscreteAverage(
-            healthStore: healthStore, identifier: .walkingSpeed,
-            start: start30d, end: now, unit: speedUnit
+            healthStore: healthStore,
+            descriptor: .walkingSpeedMps,
+            start: start30d,
+            end: now
         )
         async let stepLen30d = queryOptionalDailyDiscreteAverage(
-            healthStore: healthStore, identifier: .walkingStepLength,
-            start: start30d, end: now, unit: meterUnit
+            healthStore: healthStore,
+            descriptor: .walkingStepLengthCm,
+            start: start30d,
+            end: now
         )
         async let asym30d = queryOptionalDailyDiscreteAverage(
-            healthStore: healthStore, identifier: .walkingAsymmetryPercentage,
-            start: start30d, end: now, unit: percentUnit
+            healthStore: healthStore,
+            descriptor: .walkingAsymmetryPercent,
+            start: start30d,
+            end: now
         )
         async let doubleSup30d = queryOptionalDailyDiscreteAverage(
-            healthStore: healthStore, identifier: .walkingDoubleSupportPercentage,
-            start: start30d, end: now, unit: percentUnit
+            healthStore: healthStore,
+            descriptor: .walkingDoubleSupportPercent,
+            start: start30d,
+            end: now
         )
         async let steadiness30d = queryOptionalQuantitySamples(
-            healthStore: healthStore, identifier: .appleWalkingSteadiness,
-            start: start30d, end: now, unit: percentUnit
+            healthStore: healthStore,
+            descriptor: .appleWalkingSteadinessPercent,
+            start: start30d,
+            end: now
         )
+        let start90d = now.addingTimeInterval(-90 * 24 * 60 * 60)
         async let latestHeightCm = queryLatestQuantityValue(
             healthStore: healthStore, identifier: .height, unit: .meterUnit(with: .centi)
         )
@@ -503,29 +836,34 @@ final class HealthVitalsStore: ObservableObject {
             healthStore: healthStore, identifier: .bodyMassIndex, unit: countUnit
         )
         async let latestBodyFat = queryLatestQuantityValue(
-            healthStore: healthStore, identifier: .bodyFatPercentage, unit: percentUnit
+            healthStore: healthStore, descriptor: .bodyFatPercent
+        )
+        async let latestBP = queryLatestBloodPressure(
+            healthStore: healthStore, since: start90d
         )
 
+        let rawBioSex = Self.readBiologicalSex(from: healthStore)
+        let detectedAgeYears = Self.readChronologicalAgeYears(from: healthStore, now: now)
         let detectedSex: GaitBodyForm? = {
-            guard let bioSex = try? healthStore.biologicalSex().biologicalSex else { return nil }
-            switch bioSex {
+            guard let rawBioSex else { return nil }
+            switch rawBioSex {
             case .female: return .female
             case .male: return .male
             default: return nil
             }
         }()
 
-        let (hr, rhr, hrv, sleep, workouts, temp, resp, spo2) = try await (
-            hr24h, rhr14d, hrv14d, sleep36h, workouts36h, temp14d, resp14d, spo2_14d
+        let (hr, rhr, hrv, sleepAll7d, workouts, temp, resp, spo2) = try await (
+            hr24h, rhr14d, hrv14d, sleep7d, workouts36h, temp14d, resp14d, spo2_14d
         )
-        let (breathing, basal, active, vo2, hrr, walkHR) = try await (
-            breathing14d, basal7d, active7d, vo2_30d, hrr_30d, walkHR_30d
+        let (breathing, basal, active, steps, vo2, hrr, walkHR) = try await (
+            breathing14d, basal7d, active7d, steps7d, vo2_30d, hrr_30d, walkHR_30d
         )
         let (walkSpeed, stepLen, asym, doubleSup, steadiness) = try await (
             walkSpeed30d, stepLen30d, asym30d, doubleSup30d, steadiness30d
         )
-        let (heightCm, weightKg, bmiVal, bodyFatVal) = await (
-            latestHeightCm, latestWeightKg, latestBMI, latestBodyFat
+        let (heightCm, weightKg, bmiVal, bodyFatVal, bloodPressure) = await (
+            latestHeightCm, latestWeightKg, latestBMI, latestBodyFat, latestBP
         )
         let bodyProfile = DetectedBodyProfile.fromHealthReadings(
             sex: detectedSex,
@@ -538,18 +876,21 @@ final class HealthVitalsStore: ObservableObject {
         // Run bucketing, interval union-merging, and readiness scoring off the MainActor.
         return await Task.detached(priority: .userInitiated) {
             let hrPoints = hr.map { HeartRateSamplePoint(date: $0.date, bpm: $0.value) }
+            let sleepRecent36h = sleepAll7d.filter { $0.endDate >= start36h }
             return HealthVitalsSnapshot.build(
                 heartRate24h: hrPoints,
                 workouts36h: workouts,
                 rhr14d: rhr,
                 hrv14d: hrv,
-                sleep36h: sleep,
+                sleep36h: sleepRecent36h,
+                sleep7d: sleepAll7d,
                 wristTemp14d: temp,
                 respiratoryRate14d: resp,
                 bloodOxygen14d: spo2,
                 breathingDisturbances14d: breathing,
                 dailyBasal7d: basal,
                 dailyActive7d: active,
+                dailySteps7d: steps,
                 vo2Max30d: vo2,
                 heartRateRecovery30d: hrr,
                 walkingHeartRate30d: walkHR,
@@ -559,52 +900,130 @@ final class HealthVitalsStore: ObservableObject {
                 doubleSupport30d: doubleSup,
                 steadiness30d: steadiness,
                 detectedBodyProfile: bodyProfile,
+                chronologicalAgeYears: detectedAgeYears,
+                biologicalSexRawValue: rawBioSex?.rawValue,
+                latestBloodPressure: bloodPressure,
                 windowEnd: now
             )
         }.value
     }
 
-    private static func queryLatestQuantityValue(
+    private nonisolated static func queryLatestBloodPressure(
         healthStore: HKHealthStore,
-        identifier: HKQuantityTypeIdentifier,
-        unit: HKUnit
-    ) async -> Double? {
-        guard let type = HKObjectType.quantityType(forIdentifier: identifier) else { return nil }
-        let sort = NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)
-        let gate = StoppableHKQueryGate<Double?>(healthStore: healthStore)
+        since: Date
+    ) async -> BloodPressureReading? {
+        if let correlated = await queryLatestBloodPressureCorrelation(healthStore: healthStore, since: since) {
+            return correlated
+        }
 
-        do {
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    let query = HKSampleQuery(
-                        sampleType: type,
-                        predicate: nil,
-                        limit: 1,
-                        sortDescriptors: [sort]
-                    ) { _, samples, error in
-                        if let error {
-                            gate.finish(.failure(error))
-                            return
-                        }
-                        guard let sample = (samples as? [HKQuantitySample])?.first,
-                              sample.quantity.is(compatibleWith: unit) else {
-                            gate.finish(.success(nil))
-                            return
-                        }
-                        let raw = sample.quantity.doubleValue(for: unit)
-                        gate.finish(.success(raw.isFinite && raw > 0 ? raw : nil))
-                    }
-                    gate.start(query: query, continuation: continuation)
-                }
-            } onCancel: {
-                gate.cancel()
-            }
-        } catch {
+        // Fallback for standalone samples written outside an HKCorrelation:
+        // only pair systolic & diastolic when their timestamps are within 60 seconds.
+        let mmHgUnit = HKUnit.millimeterOfMercury()
+        async let latestSys = queryLatestTimedQuantitySample(
+            healthStore: healthStore, identifier: .bloodPressureSystolic, unit: mmHgUnit, since: since
+        )
+        async let latestDia = queryLatestTimedQuantitySample(
+            healthStore: healthStore, identifier: .bloodPressureDiastolic, unit: mmHgUnit, since: since
+        )
+        let (sys, dia) = await (latestSys, latestDia)
+        guard let sys, let dia,
+              abs(sys.date.timeIntervalSince(dia.date)) <= 60.0,
+              (60.0...260.0).contains(sys.value),
+              (35.0...160.0).contains(dia.value),
+              sys.value > dia.value else {
             return nil
         }
+        return BloodPressureReading(systolic: sys.value, diastolic: dia.value)
     }
 
-    private static func queryBreathingDisturbanceSamples(
+    private nonisolated static func queryLatestBloodPressureCorrelation(
+        healthStore: HKHealthStore,
+        since: Date
+    ) async -> BloodPressureReading? {
+        guard let correlationType = HKCorrelationType.correlationType(forIdentifier: .bloodPressure),
+              let systolicType = HKObjectType.quantityType(forIdentifier: .bloodPressureSystolic),
+              let diastolicType = HKObjectType.quantityType(forIdentifier: .bloodPressureDiastolic) else {
+            return nil
+        }
+        let mmHgUnit = HKUnit.millimeterOfMercury()
+        let predicate = HKQuery.predicateForSamples(withStart: since, end: nil, options: .strictStartDate)
+        let descriptor = HKSampleQueryDescriptor(
+            predicates: [.correlation(type: correlationType, predicate: predicate)],
+            sortDescriptors: [SortDescriptor(\.endDate, order: .reverse)]
+        )
+        guard let correlations = try? await descriptor.result(for: healthStore) else { return nil }
+        for correlation in correlations {
+            guard let sysSample = correlation.objects(for: systolicType).first as? HKQuantitySample,
+                  let diaSample = correlation.objects(for: diastolicType).first as? HKQuantitySample,
+                  sysSample.quantity.is(compatibleWith: mmHgUnit),
+                  diaSample.quantity.is(compatibleWith: mmHgUnit) else {
+                continue
+            }
+            let sys = sysSample.quantity.doubleValue(for: mmHgUnit)
+            let dia = diaSample.quantity.doubleValue(for: mmHgUnit)
+            if sys.isFinite, dia.isFinite,
+               (60.0...260.0).contains(sys),
+               (35.0...160.0).contains(dia),
+               sys > dia {
+                return BloodPressureReading(systolic: sys, diastolic: dia)
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func queryLatestTimedQuantitySample(
+        healthStore: HKHealthStore,
+        identifier: HKQuantityTypeIdentifier,
+        unit: HKUnit,
+        since: Date? = nil
+    ) async -> TimedQuantitySample? {
+        guard let type = HKObjectType.quantityType(forIdentifier: identifier) else { return nil }
+        let predicate = since.map { HKQuery.predicateForSamples(withStart: $0, end: nil, options: .strictStartDate) }
+        let descriptor = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: type, predicate: predicate)],
+            sortDescriptors: [SortDescriptor(\.endDate, order: .reverse)],
+            limit: 1
+        )
+        guard let sample = (try? await descriptor.result(for: healthStore))?.first,
+              sample.quantity.is(compatibleWith: unit) else {
+            return nil
+        }
+        let raw = sample.quantity.doubleValue(for: unit)
+        guard raw.isFinite && raw > 0 else { return nil }
+        return TimedQuantitySample(date: sample.endDate, value: raw)
+    }
+
+    internal nonisolated static func queryLatestQuantityValue(
+        healthStore: HKHealthStore,
+        identifier: HKQuantityTypeIdentifier,
+        unit: HKUnit,
+        since: Date? = nil
+    ) async -> Double? {
+        await queryLatestTimedQuantitySample(
+            healthStore: healthStore,
+            identifier: identifier,
+            unit: unit,
+            since: since
+        )?.value
+    }
+
+    private nonisolated static func queryLatestQuantityValue(
+        healthStore: HKHealthStore,
+        descriptor: HealthKitMetricDescriptor,
+        since: Date? = nil
+    ) async -> Double? {
+        guard let raw = await queryLatestQuantityValue(
+            healthStore: healthStore,
+            identifier: descriptor.identifier,
+            unit: descriptor.unit,
+            since: since
+        ) else {
+            return nil
+        }
+        return descriptor.convertRawValue(raw)
+    }
+
+    private nonisolated static func queryBreathingDisturbanceSamples(
         healthStore: HKHealthStore,
         start: Date,
         end: Date,
@@ -622,12 +1041,13 @@ final class HealthVitalsStore: ObservableObject {
         return []
     }
 
-    private static func queryOptionalQuantitySamples(
+    private nonisolated static func queryOptionalQuantitySamples(
         healthStore: HKHealthStore,
         identifier: HKQuantityTypeIdentifier,
         start: Date,
         end: Date,
-        unit: HKUnit
+        unit: HKUnit,
+        boundaryScale: Double = 1.0
     ) async throws -> [TimedQuantitySample] {
         do {
             return try await queryQuantitySamples(
@@ -635,268 +1055,186 @@ final class HealthVitalsStore: ObservableObject {
                 identifier: identifier,
                 start: start,
                 end: end,
-                unit: unit
+                unit: unit,
+                boundaryScale: boundaryScale
             )
-        } catch {
-            if isDatabaseInaccessible(error) { throw error }
-            return []
-        }
-    }
-
-    /// Aggregates high-frequency per-bout metrics (such as 30-day walking speed, step length,
-    /// asymmetry, and double support) inside `healthd` via `HKStatisticsCollectionQuery` so
-    /// XPC transfers at most 31 daily deduplicated points instead of tens of thousands of samples.
-    private static func queryOptionalDailyDiscreteAverage(
-        healthStore: HKHealthStore,
-        identifier: HKQuantityTypeIdentifier,
-        start: Date,
-        end: Date,
-        unit: HKUnit
-    ) async throws -> [TimedQuantitySample] {
-        guard let type = HKObjectType.quantityType(forIdentifier: identifier) else { return [] }
-        let anchorDate = Calendar.current.startOfDay(for: start)
-        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
-        let interval = DateComponents(day: 1)
-        let gate = StoppableHKQueryGate<[TimedQuantitySample]>(healthStore: healthStore)
-
-        do {
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    let query = HKStatisticsCollectionQuery(
-                        quantityType: type,
-                        quantitySamplePredicate: predicate,
-                        options: .discreteAverage,
-                        anchorDate: anchorDate,
-                        intervalComponents: interval
-                    )
-                    query.initialResultsHandler = { _, collection, error in
-                        if let error {
-                            gate.finish(.failure(error))
-                            return
-                        }
-                        var points: [TimedQuantitySample] = []
-                        collection?.enumerateStatistics(from: start, to: end) { stats, _ in
-                            if let avg = stats.averageQuantity(), avg.is(compatibleWith: unit) {
-                                let clampedDate = min(end, max(start, stats.startDate.addingTimeInterval(12 * 3600)))
-                                points.append(TimedQuantitySample(
-                                    date: clampedDate,
-                                    value: avg.doubleValue(for: unit)
-                                ))
-                            }
-                        }
-                        gate.finish(.success(points))
-                    }
-                    gate.start(query: query, continuation: continuation)
-                }
-            } onCancel: {
-                gate.cancel()
-            }
         } catch {
             if isDatabaseInaccessible(error) || error is CancellationError { throw error }
             return []
         }
     }
 
-    private static func queryDailyEnergy(
+    private nonisolated static func queryOptionalQuantitySamples(
+        healthStore: HKHealthStore,
+        descriptor: HealthKitMetricDescriptor,
+        start: Date,
+        end: Date
+    ) async throws -> [TimedQuantitySample] {
+        try await queryOptionalQuantitySamples(
+            healthStore: healthStore,
+            identifier: descriptor.identifier,
+            start: start,
+            end: end,
+            unit: descriptor.unit,
+            boundaryScale: descriptor.boundaryScale
+        )
+    }
+
+    /// Aggregates high-frequency per-bout metrics (such as 30-day walking speed, step length,
+    /// asymmetry, and double support) inside `healthd` via `HKStatisticsCollectionQueryDescriptor`
+    /// so XPC transfers at most 31 daily deduplicated points instead of tens of thousands of samples.
+    private nonisolated static func queryOptionalDailyDiscreteAverage(
+        healthStore: HKHealthStore,
+        descriptor: HealthKitMetricDescriptor,
+        start: Date,
+        end: Date
+    ) async throws -> [TimedQuantitySample] {
+        guard let type = HKObjectType.quantityType(forIdentifier: descriptor.identifier) else { return [] }
+        let anchorDate = Calendar.current.startOfDay(for: start)
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        let query = HKStatisticsCollectionQueryDescriptor(
+            predicate: .quantitySample(type: type, predicate: predicate),
+            options: .discreteAverage,
+            anchorDate: anchorDate,
+            intervalComponents: DateComponents(day: 1)
+        )
+        do {
+            let collection = try await query.result(for: healthStore)
+            var points: [TimedQuantitySample] = []
+            collection.enumerateStatistics(from: start, to: end) { stats, _ in
+                if let avg = stats.averageQuantity(), let converted = descriptor.convert(quantity: avg) {
+                    let clampedDate = min(end, max(start, stats.startDate.addingTimeInterval(12 * 3600)))
+                    points.append(TimedQuantitySample(date: clampedDate, value: converted))
+                }
+            }
+            return points
+        } catch {
+            if isDatabaseInaccessible(error) || error is CancellationError { throw error }
+            return []
+        }
+    }
+
+    private nonisolated static func queryDailyCumulativeSum(
         healthStore: HKHealthStore,
         identifier: HKQuantityTypeIdentifier,
+        unit: HKUnit = .kilocalorie(),
         start: Date,
         end: Date
     ) async throws -> [Date: Double] {
         guard let type = HKObjectType.quantityType(forIdentifier: identifier) else { return [:] }
-        // Omit `.strictStartDate` so HealthKit proportionally splits basal/active samples that
+        // Omit `.strictStartDate` so HealthKit proportionally splits cumulative samples that
         // straddle the leading midnight boundary of the 7-day window.
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
-        let interval = DateComponents(day: 1)
-
-        let gate = StoppableHKQueryGate<[Date: Double]>(healthStore: healthStore)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let query = HKStatisticsCollectionQuery(
-                    quantityType: type,
-                    quantitySamplePredicate: predicate,
-                    options: .cumulativeSum,
-                    anchorDate: start,
-                    intervalComponents: interval
-                )
-                query.initialResultsHandler = { _, collection, error in
-                    if let error {
-                        gate.finish(.failure(error))
-                        return
-                    }
-                    var daily: [Date: Double] = [:]
-                    collection?.enumerateStatistics(from: start, to: end) { stats, _ in
-                        if let kcal = stats.sumQuantity()?.doubleValue(for: .kilocalorie()), kcal > 0 {
-                            daily[stats.startDate] = kcal
-                        }
-                    }
-                    gate.finish(.success(daily))
-                }
-                gate.start(query: query, continuation: continuation)
+        let query = HKStatisticsCollectionQueryDescriptor(
+            predicate: .quantitySample(type: type, predicate: predicate),
+            options: .cumulativeSum,
+            anchorDate: start,
+            intervalComponents: DateComponents(day: 1)
+        )
+        let collection = try await query.result(for: healthStore)
+        var daily: [Date: Double] = [:]
+        collection.enumerateStatistics(from: start, to: end) { stats, _ in
+            if let value = stats.sumQuantity()?.doubleValue(for: unit), value.isFinite, value > 0 {
+                daily[stats.startDate] = value
             }
-        } onCancel: {
-            gate.cancel()
         }
+        return daily
     }
 
-    private static func queryWorkouts(
+    private nonisolated static func queryWorkouts(
         healthStore: HKHealthStore,
         start: Date,
         end: Date
     ) async throws -> [HeartRateWorkoutWindow] {
-        let workoutType = HKObjectType.workoutType()
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
-        let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
         let activeEnergyType = HKQuantityType(.activeEnergyBurned)
-
-        let gate = StoppableHKQueryGate<[HeartRateWorkoutWindow]>(healthStore: healthStore)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let query = HKSampleQuery(
-                    sampleType: workoutType,
-                    predicate: predicate,
-                    limit: HKObjectQueryNoLimit,
-                    sortDescriptors: [sort]
-                ) { _, samples, error in
-                    if let error {
-                        gate.finish(.failure(error))
-                        return
-                    }
-                    let mapped: [HeartRateWorkoutWindow] = (samples as? [HKWorkout] ?? []).compactMap { workout in
-                        guard workout.endDate > workout.startDate else { return nil }
-                        let descriptor = HeartRateWorkoutWindow.descriptor(for: workout.workoutActivityType)
-                        let durationMinutes = max(1, Int((workout.duration / 60.0).rounded()))
-                        let kcal = workout.statistics(for: activeEnergyType)?
-                            .sumQuantity()?
-                            .doubleValue(for: .kilocalorie())
-                            .rounded()
-                        let sourceName = workout.sourceRevision.source.name
-                        let product = workout.sourceRevision.productType ?? ""
-                        let isWatch = product.hasPrefix("Watch") || sourceName.localizedCaseInsensitiveContains("watch")
-                        return HeartRateWorkoutWindow(
-                            start: workout.startDate,
-                            end: workout.endDate,
-                            activityName: descriptor.name,
-                            symbolName: descriptor.symbol,
-                            durationMinutes: durationMinutes,
-                            activeKilocalories: kcal.map(Int.init),
-                            isWatchSource: isWatch
-                        )
-                    }
-                    gate.finish(.success(mapped))
-                }
-                gate.start(query: query, continuation: continuation)
-            }
-        } onCancel: {
-            gate.cancel()
+        let query = HKSampleQueryDescriptor(
+            predicates: [.workout(predicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
+        )
+        let workouts = try await query.result(for: healthStore)
+        return workouts.compactMap { workout in
+            guard workout.endDate > workout.startDate else { return nil }
+            let descriptor = HeartRateWorkoutWindow.descriptor(for: workout.workoutActivityType)
+            let durationMinutes = max(1, Int((workout.duration / 60.0).rounded()))
+            let kcal = workout.statistics(for: activeEnergyType)?
+                .sumQuantity()?
+                .doubleValue(for: .kilocalorie())
+                .rounded()
+            return HeartRateWorkoutWindow(
+                start: workout.startDate,
+                end: workout.endDate,
+                activityName: descriptor.name,
+                symbolName: descriptor.symbol,
+                durationMinutes: durationMinutes,
+                activeKilocalories: kcal.map(Int.init),
+                isWatchSource: workout.isAppleWatchSource
+            )
         }
     }
 
-    private static func queryWristTempSamples(
+    private nonisolated static func queryWristTempSamples(
         healthStore: HKHealthStore,
         start: Date,
         end: Date,
         unit: HKUnit
     ) async throws -> [TimedQuantitySample] {
         if #available(iOS 16.0, *) {
-            do {
-                return try await queryQuantitySamples(
-                    healthStore: healthStore,
-                    identifier: .appleSleepingWristTemperature,
-                    start: start,
-                    end: end,
-                    unit: unit
-                )
-            } catch {
-                // Propagate locked-database errors so we preserve the cache, but treat
-                // unsupported/unavailable wrist temperature hardware as an optional empty channel.
-                if isDatabaseInaccessible(error) { throw error }
-                return []
-            }
+            return try await queryOptionalQuantitySamples(
+                healthStore: healthStore,
+                identifier: .appleSleepingWristTemperature,
+                start: start,
+                end: end,
+                unit: unit
+            )
         }
         return []
     }
 
-    private static func queryQuantitySamples(
+    private nonisolated static func queryQuantitySamples(
         healthStore: HKHealthStore,
         identifier: HKQuantityTypeIdentifier,
         start: Date,
         end: Date,
-        unit: HKUnit
+        unit: HKUnit,
+        boundaryScale: Double = 1.0
     ) async throws -> [TimedQuantitySample] {
         guard let type = HKObjectType.quantityType(forIdentifier: identifier) else { return [] }
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
-        let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
-
-        let gate = StoppableHKQueryGate<[TimedQuantitySample]>(healthStore: healthStore)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let query = HKSampleQuery(
-                    sampleType: type,
-                    predicate: predicate,
-                    limit: HKObjectQueryNoLimit,
-                    sortDescriptors: [sort]
-                ) { _, samples, error in
-                    if let error {
-                        gate.finish(.failure(error))
-                        return
-                    }
-                    let mapped: [TimedQuantitySample] = (samples as? [HKQuantitySample] ?? []).compactMap { sample in
-                        guard sample.quantity.is(compatibleWith: unit) else { return nil }
-                        return TimedQuantitySample(
-                            date: sample.startDate,
-                            value: sample.quantity.doubleValue(for: unit)
-                        )
-                    }
-                    gate.finish(.success(mapped))
-                }
-                gate.start(query: query, continuation: continuation)
-            }
-        } onCancel: {
-            gate.cancel()
+        let query = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: type, predicate: predicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
+        )
+        let samples = try await query.result(for: healthStore)
+        return samples.compactMap { sample in
+            guard sample.quantity.is(compatibleWith: unit) else { return nil }
+            return TimedQuantitySample(
+                date: sample.startDate,
+                value: sample.quantity.doubleValue(for: unit) * boundaryScale
+            )
         }
     }
 
-    private static func querySleepSamples(
+    private nonisolated static func querySleepSamples(
         healthStore: HKHealthStore,
         start: Date,
         end: Date
     ) async throws -> [RawSleepSample] {
         guard let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return [] }
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
-        let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
-
-        let gate = StoppableHKQueryGate<[RawSleepSample]>(healthStore: healthStore)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let query = HKSampleQuery(
-                    sampleType: sleepType,
-                    predicate: predicate,
-                    limit: HKObjectQueryNoLimit,
-                    sortDescriptors: [sort]
-                ) { _, samples, error in
-                    if let error {
-                        gate.finish(.failure(error))
-                        return
-                    }
-                    let mapped: [RawSleepSample] = (samples as? [HKCategorySample] ?? []).map { sample in
-                        let sourceName = sample.sourceRevision.source.name
-                        let product = sample.sourceRevision.productType ?? ""
-                        let isWatch = product.hasPrefix("Watch") || sourceName.localizedCaseInsensitiveContains("watch")
-                        return RawSleepSample(
-                            startDate: sample.startDate,
-                            endDate: sample.endDate,
-                            categoryValue: sample.value,
-                            sourceKey: sourceName,
-                            isWatchSource: isWatch
-                        )
-                    }
-                    gate.finish(.success(mapped))
-                }
-                gate.start(query: query, continuation: continuation)
-            }
-        } onCancel: {
-            gate.cancel()
+        let query = HKSampleQueryDescriptor(
+            predicates: [.categorySample(type: sleepType, predicate: predicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
+        )
+        let samples = try await query.result(for: healthStore)
+        return samples.map { sample in
+            RawSleepSample(
+                startDate: sample.startDate,
+                endDate: sample.endDate,
+                categoryValue: sample.value,
+                sourceKey: sample.sourceRevision.source.name,
+                isWatchSource: sample.isAppleWatchSource
+            )
         }
     }
 
@@ -1145,14 +1483,15 @@ final class HealthVitalsStore: ObservableObject {
                 defaultRange: 10...22
             )
         case .bloodOxygen:
+            let descriptor = HealthKitMetricDescriptor.oxygenSaturationPercent
             built = await Self.fetchDiscreteComparison(
                 healthStore: healthStore,
-                identifier: .oxygenSaturation,
-                unit: .percent(),
+                identifier: descriptor.identifier,
+                unit: descriptor.unit,
                 window: window,
                 stepPadding: 2.0,
                 defaultRange: 92...100,
-                valueTransform: { $0 <= 1.0 ? $0 * 100.0 : $0 }
+                valueTransform: { descriptor.convertRawValue($0) }
             )
         case .breathingDisturbances:
             if #available(iOS 18.0, *) {
@@ -1185,58 +1524,47 @@ final class HealthVitalsStore: ObservableObject {
         let key = Self.explorerKey("gait.\(kind.rawValue)", window: window)
         if let cached = explorerMetricCache[key] { return cached }
 
-        let identifier: HKQuantityTypeIdentifier
-        let unit: HKUnit
+        let descriptor: HealthKitMetricDescriptor
         let pad: Double
         let defRange: ClosedRange<Double>
         var allowZero = false
         var zeroFloor = false
-        var transform: @Sendable (Double) -> Double = { $0 }
 
         switch kind {
         case .speed:
-            identifier = .walkingSpeed
-            unit = HKUnit.meter().unitDivided(by: .second())
+            descriptor = .walkingSpeedMps
             pad = 0.15
             defRange = 0.8...1.8
         case .stepLength:
-            identifier = .walkingStepLength
-            unit = .meter()
+            descriptor = .walkingStepLengthCm
             pad = 5.0
             defRange = 45...90
-            transform = { $0 < 3.0 ? $0 * 100.0 : $0 }
         case .asymmetry:
-            identifier = .walkingAsymmetryPercentage
-            unit = .percent()
+            descriptor = .walkingAsymmetryPercent
             pad = 1.0
             defRange = 0...10
             allowZero = true
             zeroFloor = true
-            transform = { $0 <= 1.0 ? $0 * 100.0 : $0 }
         case .doubleSupport:
-            identifier = .walkingDoubleSupportPercentage
-            unit = .percent()
+            descriptor = .walkingDoubleSupportPercent
             pad = 2.0
             defRange = 20...40
-            transform = { $0 <= 1.0 ? $0 * 100.0 : $0 }
         case .steadiness:
-            identifier = .appleWalkingSteadiness
-            unit = .percent()
+            descriptor = .appleWalkingSteadinessPercent
             pad = 5.0
             defRange = 50...100
-            transform = { $0 <= 1.0 ? $0 * 100.0 : $0 }
         }
 
         let built = await Self.fetchDiscreteComparison(
             healthStore: healthStore,
-            identifier: identifier,
-            unit: unit,
+            identifier: descriptor.identifier,
+            unit: descriptor.unit,
             window: window,
             stepPadding: pad,
             defaultRange: defRange,
             allowZero: allowZero,
             includeZeroFloor: zeroFloor,
-            valueTransform: transform
+            valueTransform: { descriptor.convertRawValue($0) }
         )
         guard !Task.isCancelled else { return nil }
         explorerMetricCache[key] = built
@@ -1357,6 +1685,15 @@ final class HealthVitalsStore: ObservableObject {
             windowEnd: window.primaryEnd,
             interval: interval
         )
+        async let pSteps = Self.queryCumulativeBuckets(
+            healthStore: healthStore,
+            identifier: .stepCount,
+            unit: .count(),
+            start: window.primaryStart,
+            end: window.primaryQueryEnd,
+            windowEnd: window.primaryEnd,
+            interval: interval
+        )
         async let cBasal: [Date: Double] = {
             guard let cStart = window.comparisonStart, let cEnd = window.comparisonEnd, window.hasComparison else {
                 return [:]
@@ -1384,13 +1721,14 @@ final class HealthVitalsStore: ObservableObject {
             )
         }()
 
-        let (pb, pa, cb, ca) = await (pBasal, pActive, cBasal, cActive)
+        let (pb, pa, ps, cb, ca) = await (pBasal, pActive, pSteps, cBasal, cActive)
         guard !Task.isCancelled else { return nil }
 
         let built = await Task.detached(priority: .userInitiated) {
             EnergyPeriodComparisonSummary.build(
                 primaryBasal: pb,
                 primaryActive: pa,
+                primarySteps: ps,
                 comparisonBasal: cb,
                 comparisonActive: ca,
                 window: window,
@@ -1451,7 +1789,7 @@ final class HealthVitalsStore: ObservableObject {
 
     // MARK: - Low-Level Multi-Scale Statistics Collection Helpers
 
-    private static func fetchDiscreteComparison(
+    private nonisolated static func fetchDiscreteComparison(
         healthStore: HKHealthStore,
         identifier: HKQuantityTypeIdentifier,
         unit: HKUnit,
@@ -1503,11 +1841,8 @@ final class HealthVitalsStore: ObservableObject {
 
             if relativeToSharedBaseline {
                 let allValues = (pRaw + cRaw).map(\.value)
-                let sharedRef: Double? = allValues.isEmpty
-                    ? nil
-                    : (allValues.reduce(0, +) / Double(allValues.count))
-                if let ref = sharedRef {
-                    primaryPoints = pRaw.map {
+                if let ref = allValues.isEmpty ? nil : (allValues.reduce(0, +) / Double(allValues.count)) {
+                    let shift: (TimeSeriesBucketPoint) -> TimeSeriesBucketPoint = {
                         TimeSeriesBucketPoint(
                             date: $0.date,
                             originalDate: $0.originalDate,
@@ -1517,16 +1852,8 @@ final class HealthVitalsStore: ObservableObject {
                             sampleCount: $0.sampleCount
                         )
                     }
-                    rawCompUnaligned = cRaw.map {
-                        TimeSeriesBucketPoint(
-                            date: $0.date,
-                            originalDate: $0.originalDate,
-                            value: $0.value - ref,
-                            minValue: $0.minValue.map { $0 - ref },
-                            maxValue: $0.maxValue.map { $0 - ref },
-                            sampleCount: $0.sampleCount
-                        )
-                    }
+                    primaryPoints = pRaw.map(shift)
+                    rawCompUnaligned = cRaw.map(shift)
                 } else {
                     primaryPoints = []
                     rawCompUnaligned = []
@@ -1536,11 +1863,8 @@ final class HealthVitalsStore: ObservableObject {
                 rawCompUnaligned = cRaw
             }
 
-            let alignedComp: [TimeSeriesBucketPoint] = rawCompUnaligned.compactMap { pt in
-                guard let aligned = window.alignComparisonDate(pt.originalDate, calendar: calendar) else {
-                    return nil
-                }
-                return TimeSeriesBucketPoint(
+            let alignedComp = window.alignComparisonPoints(rawCompUnaligned, calendar: calendar, sourceDate: \.originalDate) { pt, aligned in
+                TimeSeriesBucketPoint(
                     date: aligned,
                     originalDate: pt.originalDate,
                     value: pt.value,
@@ -1549,7 +1873,7 @@ final class HealthVitalsStore: ObservableObject {
                     secondaryValue: pt.secondaryValue,
                     sampleCount: pt.sampleCount
                 )
-            }.sorted { $0.date < $1.date }
+            }
 
             return ComparisonMetricSummary.finalize(
                 window: window,
@@ -1564,7 +1888,7 @@ final class HealthVitalsStore: ObservableObject {
         }.value
     }
 
-    private static func queryDiscreteBuckets(
+    private nonisolated static func queryDiscreteBuckets(
         healthStore: HKHealthStore,
         identifier: HKQuantityTypeIdentifier,
         unit: HKUnit,
@@ -1594,71 +1918,53 @@ final class HealthVitalsStore: ObservableObject {
         let options: HKStatisticsOptions = includeMinMax
             ? [.discreteAverage, .discreteMin, .discreteMax]
             : .discreteAverage
-        let interval = scale.bucketIntervalComponents
-        let gate = StoppableHKQueryGate<[TimeSeriesBucketPoint]>(healthStore: healthStore)
+        let query = HKStatisticsCollectionQueryDescriptor(
+            predicate: .quantitySample(type: type, predicate: predicate),
+            options: options,
+            anchorDate: anchorDate,
+            intervalComponents: scale.bucketIntervalComponents
+        )
+        guard let collection = try? await query.result(for: healthStore) else { return [] }
 
-        do {
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    let query = HKStatisticsCollectionQuery(
-                        quantityType: type,
-                        quantitySamplePredicate: predicate,
-                        options: options,
-                        anchorDate: anchorDate,
-                        intervalComponents: interval
-                    )
-                    query.initialResultsHandler = { _, collection, error in
-                        if let error {
-                            gate.finish(.failure(error))
-                            return
-                        }
-                        var points: [TimeSeriesBucketPoint] = []
-                        let enumEnd = max(windowStart, queryEnd.addingTimeInterval(-0.001))
-                        collection?.enumerateStatistics(from: windowStart, to: enumEnd) { stats, _ in
-                            guard stats.startDate >= windowStart, stats.startDate < windowEnd,
-                                  let avgQ = stats.averageQuantity(), avgQ.is(compatibleWith: unit) else {
-                                return
-                            }
-                            let val = valueTransform(avgQ.doubleValue(for: unit))
-                            guard val.isFinite, (allowZero ? val >= 0 : val > 0) else { return }
-
-                            let lo = includeMinMax
-                                ? stats.minimumQuantity().flatMap { $0.is(compatibleWith: unit) ? valueTransform($0.doubleValue(for: unit)) : nil }
-                                : nil
-                            let hi = includeMinMax
-                                ? stats.maximumQuantity().flatMap { $0.is(compatibleWith: unit) ? valueTransform($0.doubleValue(for: unit)) : nil }
-                                : nil
-
-                            let plotDate = ComparisonMetricSummary.bucketPlotDate(
-                                bucketStart: stats.startDate,
-                                scale: scale,
-                                windowStart: windowStart,
-                                windowEnd: windowEnd
-                            )
-                            points.append(TimeSeriesBucketPoint(
-                                date: plotDate,
-                                originalDate: plotDate,
-                                value: val,
-                                minValue: lo,
-                                maxValue: hi,
-                                sampleCount: 1
-                            ))
-                        }
-                        gate.finish(.success(points))
-                    }
-                    gate.start(query: query, continuation: continuation)
-                }
-            } onCancel: {
-                gate.cancel()
+        var points: [TimeSeriesBucketPoint] = []
+        let enumEnd = max(windowStart, queryEnd.addingTimeInterval(-0.001))
+        collection.enumerateStatistics(from: windowStart, to: enumEnd) { stats, _ in
+            guard stats.startDate >= windowStart, stats.startDate < windowEnd,
+                  let avgQ = stats.averageQuantity(), avgQ.is(compatibleWith: unit) else {
+                return
             }
-        } catch {
-            return []
+            let val = valueTransform(avgQ.doubleValue(for: unit))
+            guard val.isFinite, (allowZero ? val >= 0 : val > 0) else { return }
+
+            let lo = includeMinMax
+                ? stats.minimumQuantity().flatMap { $0.is(compatibleWith: unit) ? valueTransform($0.doubleValue(for: unit)) : nil }
+                : nil
+            let hi = includeMinMax
+                ? stats.maximumQuantity().flatMap { $0.is(compatibleWith: unit) ? valueTransform($0.doubleValue(for: unit)) : nil }
+                : nil
+
+            let plotDate = ComparisonMetricSummary.bucketPlotDate(
+                bucketStart: stats.startDate,
+                scale: scale,
+                windowStart: windowStart,
+                windowEnd: windowEnd
+            )
+            points.append(TimeSeriesBucketPoint(
+                date: plotDate,
+                originalDate: plotDate,
+                value: val,
+                minValue: lo,
+                maxValue: hi,
+                sampleCount: 1
+            ))
         }
+        return points
     }
 
-    private static func queryCumulativeBuckets(
+    private nonisolated static func queryCumulativeBuckets(
         healthStore: HKHealthStore,
         identifier: HKQuantityTypeIdentifier,
+        unit: HKUnit = .kilocalorie(),
         start: Date,
         end: Date,
         windowEnd: Date,
@@ -1670,46 +1976,28 @@ final class HealthVitalsStore: ObservableObject {
         }
         let anchorDate = Calendar.current.startOfDay(for: start)
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
-        let gate = StoppableHKQueryGate<[Date: Double]>(healthStore: healthStore)
+        let query = HKStatisticsCollectionQueryDescriptor(
+            predicate: .quantitySample(type: type, predicate: predicate),
+            options: .cumulativeSum,
+            anchorDate: anchorDate,
+            intervalComponents: interval
+        )
+        guard let collection = try? await query.result(for: healthStore) else { return [:] }
 
-        do {
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    let query = HKStatisticsCollectionQuery(
-                        quantityType: type,
-                        quantitySamplePredicate: predicate,
-                        options: .cumulativeSum,
-                        anchorDate: anchorDate,
-                        intervalComponents: interval
-                    )
-                    query.initialResultsHandler = { _, collection, error in
-                        if let error {
-                            gate.finish(.failure(error))
-                            return
-                        }
-                        var buckets: [Date: Double] = [:]
-                        let enumEnd = max(start, end.addingTimeInterval(-0.001))
-                        collection?.enumerateStatistics(from: start, to: enumEnd) { stats, _ in
-                            guard stats.startDate >= start, stats.startDate < windowEnd,
-                                  let kcal = stats.sumQuantity()?.doubleValue(for: .kilocalorie()),
-                                  kcal.isFinite, kcal > 0 else {
-                                return
-                            }
-                            buckets[stats.startDate] = kcal
-                        }
-                        gate.finish(.success(buckets))
-                    }
-                    gate.start(query: query, continuation: continuation)
-                }
-            } onCancel: {
-                gate.cancel()
+        var buckets: [Date: Double] = [:]
+        let enumEnd = max(start, end.addingTimeInterval(-0.001))
+        collection.enumerateStatistics(from: start, to: enumEnd) { stats, _ in
+            guard stats.startDate >= start, stats.startDate < windowEnd,
+                  let value = stats.sumQuantity()?.doubleValue(for: unit),
+                  value.isFinite, value > 0 else {
+                return
             }
-        } catch {
-            return [:]
+            buckets[stats.startDate] = value
         }
+        return buckets
     }
 
-    private static func queryWindowScalarAverage(
+    private nonisolated static func queryWindowScalarAverage(
         healthStore: HKHealthStore,
         identifier: HKQuantityTypeIdentifier,
         start: Date,
@@ -1721,32 +2009,13 @@ final class HealthVitalsStore: ObservableObject {
             return nil
         }
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
-        let gate = StoppableHKQueryGate<Double?>(healthStore: healthStore)
-
-        do {
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    let query = HKStatisticsQuery(
-                        quantityType: type,
-                        quantitySamplePredicate: predicate,
-                        options: .discreteAverage
-                    ) { _, stats, error in
-                        if let error {
-                            gate.finish(.failure(error))
-                            return
-                        }
-                        let avg = stats?.averageQuantity().flatMap {
-                            $0.is(compatibleWith: unit) ? $0.doubleValue(for: unit) : nil
-                        }
-                        gate.finish(.success(avg))
-                    }
-                    gate.start(query: query, continuation: continuation)
-                }
-            } onCancel: {
-                gate.cancel()
-            }
-        } catch {
-            return nil
+        let query = HKStatisticsQueryDescriptor(
+            predicate: .quantitySample(type: type, predicate: predicate),
+            options: .discreteAverage
+        )
+        guard let stats = try? await query.result(for: healthStore) else { return nil }
+        return stats.averageQuantity().flatMap {
+            $0.is(compatibleWith: unit) ? $0.doubleValue(for: unit) : nil
         }
     }
 }

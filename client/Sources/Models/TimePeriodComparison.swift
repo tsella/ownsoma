@@ -42,15 +42,21 @@ enum ChartTimeScale: String, CaseIterable, Identifiable, Equatable, Hashable, Se
         self != .year
     }
 
+    /// Bucket calendar step component corresponding to `bucketIntervalComponents`.
+    var bucketCalendarStep: Calendar.Component {
+        switch self {
+        case .day: return .hour
+        case .week, .month: return .day
+        case .year: return .month
+        }
+    }
+
     /// HealthKit statistics bucket interval used for this horizon.
     var bucketIntervalComponents: DateComponents {
         switch self {
-        case .day:
-            return DateComponents(hour: 1)
-        case .week, .month:
-            return DateComponents(day: 1)
-        case .year:
-            return DateComponents(month: 1)
+        case .day: return DateComponents(hour: 1)
+        case .week, .month: return DateComponents(day: 1)
+        case .year: return DateComponents(month: 1)
         }
     }
 }
@@ -403,6 +409,78 @@ struct ResolvedPeriodWindow: Equatable, Sendable {
         }
     }
 
+    /// Enumerates `(bucketStart, plotDate)` slots across `[start, end)` for `scale`.
+    static func mapBuckets<Result>(
+        from start: Date,
+        to end: Date,
+        scale: ChartTimeScale,
+        calendar: Calendar,
+        _ build: (_ bucketStart: Date, _ plotDate: Date) -> Result
+    ) -> [Result] {
+        let step = scale.bucketCalendarStep
+        var results: [Result] = []
+        var cursor = start
+        while cursor < end {
+            let plot = ComparisonMetricSummary.bucketPlotDate(
+                bucketStart: cursor,
+                scale: scale,
+                windowStart: start,
+                windowEnd: end
+            )
+            results.append(build(cursor, plot))
+            guard let next = calendar.date(byAdding: step, value: 1, to: cursor), next > cursor else { break }
+            cursor = next
+        }
+        return results
+    }
+
+    /// Aligns an arbitrary comparison-period series onto `primaryStart..<primaryEnd`, sorted by aligned `date`.
+    func alignComparisonPoints<Element>(
+        _ items: [Element],
+        calendar: Calendar = .current,
+        sourceDate: (Element) -> Date,
+        makePoint: (Element, _ alignedDate: Date) -> TimeSeriesBucketPoint?
+    ) -> [TimeSeriesBucketPoint] {
+        items.compactMap { item in
+            guard let aligned = alignComparisonDate(sourceDate(item), calendar: calendar) else { return nil }
+            return makePoint(item, aligned)
+        }.sorted { $0.date < $1.date }
+    }
+
+    /// Computes period-over-period delta (when comparing) or intra-period trend delta (last - first).
+    static func computeDelta(
+        hasComparison: Bool,
+        primaryValue: Double?,
+        comparisonValue: Double?,
+        intraPeriodFirst: Double?,
+        intraPeriodLast: Double?
+    ) -> (delta: Double?, percentDelta: Double?) {
+        if hasComparison {
+            guard let p = primaryValue, let c = comparisonValue else { return (nil, nil) }
+            let d = p - c
+            return (d, abs(c) > 1e-9 ? ((d / c) * 100.0) : nil)
+        }
+        guard let first = intraPeriodFirst, let last = intraPeriodLast else { return (nil, nil) }
+        let d = last - first
+        return (d, abs(first) > 1e-9 ? ((d / first) * 100.0) : nil)
+    }
+
+    /// Shared nearest-element lookup by timestamp, optionally bounded by `maxDistance`.
+    static func nearestElement<Element>(
+        in items: [Element],
+        to date: Date,
+        maxDistance: TimeInterval? = nil,
+        keyDate: (Element) -> Date
+    ) -> Element? {
+        guard let best = items.min(by: {
+            abs(keyDate($0).timeIntervalSince(date)) < abs(keyDate($1).timeIntervalSince(date))
+        }) else { return nil }
+        if let maxDistance, abs(keyDate(best).timeIntervalSince(date)) > maxDistance {
+            return nil
+        }
+        return best
+    }
+
     private static func formatMonthDay(_ date: Date, now: Date, calendar: Calendar) -> String {
         let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
         if sameYear {
@@ -489,25 +567,21 @@ struct ComparisonMetricSummary: Equatable, Sendable {
     var hasComparisonData: Bool { !comparisonPoints.isEmpty }
 
     func nearestPrimary(to date: Date) -> TimeSeriesBucketPoint? {
-        Self.nearest(in: primaryPoints, to: date)
+        Self.nearestSorted(in: primaryPoints, to: date)
     }
 
     func nearestComparison(to date: Date, maxDistance: TimeInterval) -> TimeSeriesBucketPoint? {
-        guard let candidate = Self.nearest(in: comparisonPoints, to: date) else { return nil }
+        guard let candidate = Self.nearestSorted(in: comparisonPoints, to: date) else { return nil }
         return abs(candidate.date.timeIntervalSince(date)) <= maxDistance ? candidate : nil
     }
 
-    private static func nearest(in points: [TimeSeriesBucketPoint], to date: Date) -> TimeSeriesBucketPoint? {
+    private static func nearestSorted(in points: [TimeSeriesBucketPoint], to date: Date) -> TimeSeriesBucketPoint? {
         guard !points.isEmpty else { return nil }
         var low = 0
         var high = points.count - 1
         while low < high {
             let mid = (low + high) / 2
-            if points[mid].date < date {
-                low = mid + 1
-            } else {
-                high = mid
-            }
+            if points[mid].date < date { low = mid + 1 } else { high = mid }
         }
         if low == 0 { return points[0] }
         let before = points[low - 1]
@@ -559,11 +633,8 @@ struct ComparisonMetricSummary: Equatable, Sendable {
             rawComparisonBuckets = []
         }
 
-        let alignedComparison: [TimeSeriesBucketPoint] = rawComparisonBuckets.compactMap { pt in
-            guard let aligned = window.alignComparisonDate(pt.originalDate, calendar: calendar) else {
-                return nil
-            }
-            return TimeSeriesBucketPoint(
+        let alignedComparison = window.alignComparisonPoints(rawComparisonBuckets, calendar: calendar, sourceDate: \.originalDate) { pt, aligned in
+            TimeSeriesBucketPoint(
                 date: aligned,
                 originalDate: pt.originalDate,
                 value: pt.value,
@@ -572,7 +643,7 @@ struct ComparisonMetricSummary: Equatable, Sendable {
                 secondaryValue: pt.secondaryValue,
                 sampleCount: pt.sampleCount
             )
-        }.sorted { $0.date < $1.date }
+        }
 
         return finalize(
             window: window,
@@ -684,27 +755,13 @@ struct ComparisonMetricSummary: Equatable, Sendable {
         let cTotal: Double? = cSource.isEmpty ? nil : cSource.reduce(0) { $0 + $1.value }
         let cAvg: Double? = cSource.isEmpty ? nil : (cTotal! / Double(cSource.count))
 
-        let delta: Double?
-        let pctDelta: Double?
-        if window.hasComparison {
-            if let pAvg, let cAvg {
-                let d = pAvg - cAvg
-                delta = d
-                pctDelta = abs(cAvg) > 1e-9 ? ((d / cAvg) * 100.0) : nil
-            } else {
-                delta = nil
-                pctDelta = nil
-            }
-        } else if primaryPoints.count >= 2 {
-            let first = primaryPoints.first!.value
-            let last = primaryPoints.last!.value
-            let d = last - first
-            delta = d
-            pctDelta = abs(first) > 1e-9 ? ((d / first) * 100.0) : nil
-        } else {
-            delta = nil
-            pctDelta = nil
-        }
+        let (delta, pctDelta) = ResolvedPeriodWindow.computeDelta(
+            hasComparison: window.hasComparison,
+            primaryValue: pAvg,
+            comparisonValue: cAvg,
+            intraPeriodFirst: primaryPoints.count >= 2 ? primaryPoints.first?.value : nil,
+            intraPeriodLast: primaryPoints.count >= 2 ? primaryPoints.last?.value : nil
+        )
 
         var allLowCandidates: [Double] = []
         var allHighCandidates: [Double] = []
@@ -788,6 +845,21 @@ struct EnergyPeriodBucket: Identifiable, Equatable, Sendable {
     let plotDate: Date
     let basalKcal: Double
     let activeKcal: Double
+    let stepCount: Double?
+
+    init(
+        date: Date,
+        plotDate: Date,
+        basalKcal: Double,
+        activeKcal: Double,
+        stepCount: Double? = nil
+    ) {
+        self.date = date
+        self.plotDate = plotDate
+        self.basalKcal = basalKcal
+        self.activeKcal = activeKcal
+        self.stepCount = stepCount
+    }
 
     var tdeeKcal: Double { basalKcal + activeKcal }
 
@@ -811,6 +883,8 @@ struct EnergyPeriodComparisonSummary: Equatable, Sendable {
     let headlineTDEE: Double?
     let headlineBasal: Double?
     let headlineActive: Double?
+    /// On `.day`, represents total day steps; on `.week`/`.month`/`.year`, represents average daily steps.
+    let headlineSteps: Double?
     let averageTDEE: Double?
     let comparisonHeadlineTDEE: Double?
     let deltaTDEE: Double?
@@ -819,21 +893,17 @@ struct EnergyPeriodComparisonSummary: Equatable, Sendable {
     let hasAnyData: Bool
 
     func nearestBucket(to date: Date) -> EnergyPeriodBucket? {
-        buckets.min {
-            abs($0.plotDate.timeIntervalSince(date)) < abs($1.plotDate.timeIntervalSince(date))
-        }
+        ResolvedPeriodWindow.nearestElement(in: buckets, to: date, keyDate: \.plotDate)
     }
 
     func nearestComparison(to date: Date, maxDistance: TimeInterval) -> TimeSeriesBucketPoint? {
-        guard let best = comparisonPoints.min(by: {
-            abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date))
-        }) else { return nil }
-        return abs(best.date.timeIntervalSince(date)) <= maxDistance ? best : nil
+        ResolvedPeriodWindow.nearestElement(in: comparisonPoints, to: date, maxDistance: maxDistance, keyDate: \.date)
     }
 
     static func build(
         primaryBasal: [Date: Double],
         primaryActive: [Date: Double],
+        primarySteps: [Date: Double] = [:],
         comparisonBasal: [Date: Double] = [:],
         comparisonActive: [Date: Double] = [:],
         window: ResolvedPeriodWindow,
@@ -845,6 +915,7 @@ struct EnergyPeriodComparisonSummary: Equatable, Sendable {
         let primaryBuckets = buildBuckets(
             basal: primaryBasal,
             active: primaryActive,
+            steps: primarySteps,
             windowStart: window.primaryStart,
             windowEnd: window.primaryEnd,
             scale: window.scale,
@@ -858,6 +929,7 @@ struct EnergyPeriodComparisonSummary: Equatable, Sendable {
             rawCompBuckets = buildBuckets(
                 basal: comparisonBasal,
                 active: comparisonActive,
+                steps: [:],
                 windowStart: cStart,
                 windowEnd: cEnd,
                 scale: window.scale,
@@ -869,31 +941,22 @@ struct EnergyPeriodComparisonSummary: Equatable, Sendable {
             rawCompBuckets = []
         }
 
-        let alignedComp: [TimeSeriesBucketPoint] = rawCompBuckets.compactMap { b in
-            guard b.tdeeKcal > 0,
-                  let aligned = window.alignComparisonDate(b.plotDate, calendar: calendar) else {
-                return nil
-            }
-            return TimeSeriesBucketPoint(
-                date: aligned,
-                originalDate: b.plotDate,
-                value: b.tdeeKcal
-            )
-        }.sorted { $0.date < $1.date }
+        let alignedComp = window.alignComparisonPoints(rawCompBuckets, calendar: calendar, sourceDate: \.plotDate) { b, aligned in
+            guard b.tdeeKcal > 0 else { return nil }
+            return TimeSeriesBucketPoint(date: aligned, originalDate: b.plotDate, value: b.tdeeKcal)
+        }
 
         let nonZeroPrimary = primaryBuckets.filter { $0.tdeeKcal > 0 }
-        let hasAny = !nonZeroPrimary.isEmpty || !alignedComp.isEmpty
-
-        let latestBucket: EnergyPeriodBucket?
-        if window.scale == .day {
-            latestBucket = nonZeroPrimary.last
-        } else {
-            latestBucket = primaryBuckets.last(where: { $0.tdeeKcal > 0 }) ?? primaryBuckets.last
-        }
+        let nonZeroSteps = primaryBuckets.filter { ($0.stepCount ?? 0) > 0 }
+        let hasAny = !nonZeroPrimary.isEmpty || !nonZeroSteps.isEmpty || !alignedComp.isEmpty
+        let latestBucket: EnergyPeriodBucket? = window.scale == .day
+            ? nonZeroPrimary.last
+            : (primaryBuckets.last(where: { $0.tdeeKcal > 0 }) ?? primaryBuckets.last)
 
         let headTDEE: Double?
         let headBasal: Double?
         let headActive: Double?
+        let headSteps: Double?
         let avgLine: Double?
         let compHeadTDEE: Double?
 
@@ -901,37 +964,30 @@ struct EnergyPeriodComparisonSummary: Equatable, Sendable {
             let sumBasal = primaryBuckets.reduce(0) { $0 + $1.basalKcal }
             let sumActive = primaryBuckets.reduce(0) { $0 + $1.activeKcal }
             let sumTotal = sumBasal + sumActive
+            let sumSteps = primaryBuckets.reduce(0) { $0 + ($1.stepCount ?? 0) }
             headTDEE = sumTotal > 0 ? sumTotal : nil
             headBasal = sumTotal > 0 ? sumBasal : nil
             headActive = sumTotal > 0 ? sumActive : nil
+            headSteps = sumSteps > 0 ? sumSteps : nil
             avgLine = nil
 
             if window.hasComparison, let cStart = window.comparisonStart {
-                // When viewing partial Today (offset == 0), compare against matching elapsed hours
-                // of the comparison day so 10 AM Today is compared fairly against 10 AM Yesterday/1y ago.
-                let cutoff: Date
-                if window.periodOffset == 0 {
-                    let elapsed = max(0, min(86_400, now.timeIntervalSince(window.primaryStart)))
-                    cutoff = cStart.addingTimeInterval(elapsed)
-                } else {
-                    cutoff = window.comparisonEnd ?? cStart.addingTimeInterval(86_400)
-                }
-                let matchingComp = rawCompBuckets.filter { $0.date < cutoff }
-                let compSum = matchingComp.reduce(0) { $0 + $1.tdeeKcal }
+                // Compare partial Today against matching elapsed hours of the comparison day.
+                let cutoff: Date = window.periodOffset == 0
+                    ? cStart.addingTimeInterval(max(0, min(86_400, now.timeIntervalSince(window.primaryStart))))
+                    : (window.comparisonEnd ?? cStart.addingTimeInterval(86_400))
+                let compSum = rawCompBuckets.filter { $0.date < cutoff }.reduce(0) { $0 + $1.tdeeKcal }
                 compHeadTDEE = compSum > 0 ? compSum : nil
             } else {
                 compHeadTDEE = nil
             }
         } else {
-            // Exclude partial Today when prior completed days/months exist so morning readings
-            // do not artificially depress the period's daily TDEE average.
-            let completedSample: [EnergyPeriodBucket]
-            if window.periodOffset == 0 && window.scale != .year {
+            // Exclude partial Today when prior completed days exist so mornings don't depress averages.
+            let completedSample: [EnergyPeriodBucket] = {
+                guard window.periodOffset == 0, window.scale != .year else { return nonZeroPrimary }
                 let prior = nonZeroPrimary.filter { !calendar.isDate($0.date, inSameDayAs: todayStart) }
-                completedSample = prior.isEmpty ? nonZeroPrimary : prior
-            } else {
-                completedSample = nonZeroPrimary
-            }
+                return prior.isEmpty ? nonZeroPrimary : prior
+            }()
 
             if !completedSample.isEmpty {
                 let c = Double(completedSample.count)
@@ -941,41 +997,33 @@ struct EnergyPeriodComparisonSummary: Equatable, Sendable {
                 headActive = completedSample.reduce(0) { $0 + $1.activeKcal } / c
                 avgLine = avgT
             } else {
-                headTDEE = nil
-                headBasal = nil
-                headActive = nil
-                avgLine = nil
+                (headTDEE, headBasal, headActive, avgLine) = (nil, nil, nil, nil)
+            }
+
+            let completedStepSample: [EnergyPeriodBucket] = {
+                guard window.periodOffset == 0, window.scale != .year else { return nonZeroSteps }
+                let prior = nonZeroSteps.filter { !calendar.isDate($0.date, inSameDayAs: todayStart) }
+                return prior.isEmpty ? nonZeroSteps : prior
+            }()
+            if !completedStepSample.isEmpty {
+                headSteps = completedStepSample.reduce(0) { $0 + ($1.stepCount ?? 0) } / Double(completedStepSample.count)
+            } else {
+                headSteps = nil
             }
 
             let nonZeroComp = rawCompBuckets.filter { $0.tdeeKcal > 0 }
-            if !nonZeroComp.isEmpty {
-                compHeadTDEE = nonZeroComp.reduce(0) { $0 + $1.tdeeKcal } / Double(nonZeroComp.count)
-            } else {
-                compHeadTDEE = nil
-            }
+            compHeadTDEE = nonZeroComp.isEmpty
+                ? nil
+                : (nonZeroComp.reduce(0) { $0 + $1.tdeeKcal } / Double(nonZeroComp.count))
         }
 
-        let delta: Double?
-        let pctDelta: Double?
-        if window.hasComparison {
-            if let p = headTDEE, let c = compHeadTDEE {
-                let d = p - c
-                delta = d
-                pctDelta = abs(c) > 1e-9 ? ((d / c) * 100.0) : nil
-            } else {
-                delta = nil
-                pctDelta = nil
-            }
-        } else if nonZeroPrimary.count >= 2 && window.scale != .day {
-            let first = nonZeroPrimary.first!.tdeeKcal
-            let last = nonZeroPrimary.last!.tdeeKcal
-            let d = last - first
-            delta = d
-            pctDelta = abs(first) > 1e-9 ? ((d / first) * 100.0) : nil
-        } else {
-            delta = nil
-            pctDelta = nil
-        }
+        let (delta, pctDelta) = ResolvedPeriodWindow.computeDelta(
+            hasComparison: window.hasComparison,
+            primaryValue: headTDEE,
+            comparisonValue: compHeadTDEE,
+            intraPeriodFirst: (nonZeroPrimary.count >= 2 && window.scale != .day) ? nonZeroPrimary.first?.tdeeKcal : nil,
+            intraPeriodLast: (nonZeroPrimary.count >= 2 && window.scale != .day) ? nonZeroPrimary.last?.tdeeKcal : nil
+        )
 
         let maxPrimary = primaryBuckets.map(\.tdeeKcal).max() ?? 0
         let maxComp = alignedComp.map(\.value).max() ?? 0
@@ -992,6 +1040,7 @@ struct EnergyPeriodComparisonSummary: Equatable, Sendable {
             headlineTDEE: headTDEE,
             headlineBasal: headBasal,
             headlineActive: headActive,
+            headlineSteps: headSteps,
             averageTDEE: avgLine,
             comparisonHeadlineTDEE: compHeadTDEE,
             deltaTDEE: delta,
@@ -1001,9 +1050,26 @@ struct EnergyPeriodComparisonSummary: Equatable, Sendable {
         )
     }
 
+    private static func accumulateByBucket(
+        _ raw: [Date: Double],
+        windowStart: Date,
+        windowEnd: Date,
+        scale: ChartTimeScale,
+        calendar: Calendar
+    ) -> [Date: Double] {
+        var totals: [Date: Double] = [:]
+        for (date, value) in raw where value.isFinite && value > 0 {
+            let bucket = ComparisonMetricSummary.bucketStart(for: date, scale: scale, calendar: calendar)
+            guard bucket >= windowStart, bucket < windowEnd else { continue }
+            totals[bucket, default: 0] += value
+        }
+        return totals
+    }
+
     private static func buildBuckets(
         basal: [Date: Double],
         active: [Date: Double],
+        steps: [Date: Double],
         windowStart: Date,
         windowEnd: Date,
         scale: ChartTimeScale,
@@ -1011,121 +1077,75 @@ struct EnergyPeriodComparisonSummary: Equatable, Sendable {
         todayStart: Date,
         calendar: Calendar
     ) -> [EnergyPeriodBucket] {
-        switch scale {
-        case .day:
-            var normBasal: [Date: Double] = [:]
-            for (d, v) in basal where v.isFinite && v > 0 && d >= windowStart && d < windowEnd {
-                let h = ComparisonMetricSummary.bucketStart(for: d, scale: .day, calendar: calendar)
-                normBasal[h, default: 0] += v
-            }
-            var normActive: [Date: Double] = [:]
-            for (d, v) in active where v.isFinite && v > 0 && d >= windowStart && d < windowEnd {
-                let h = ComparisonMetricSummary.bucketStart(for: d, scale: .day, calendar: calendar)
-                normActive[h, default: 0] += v
-            }
-            var result: [EnergyPeriodBucket] = []
-            var cursor = windowStart
-            while cursor < windowEnd {
-                let plot = ComparisonMetricSummary.bucketPlotDate(
-                    bucketStart: cursor, scale: .day, windowStart: windowStart, windowEnd: windowEnd
-                )
-                result.append(EnergyPeriodBucket(
+        guard scale == .year else {
+            let normBasal = accumulateByBucket(basal, windowStart: windowStart, windowEnd: windowEnd, scale: scale, calendar: calendar)
+            let normActive = accumulateByBucket(active, windowStart: windowStart, windowEnd: windowEnd, scale: scale, calendar: calendar)
+            let normSteps = accumulateByBucket(steps, windowStart: windowStart, windowEnd: windowEnd, scale: scale, calendar: calendar)
+            return ResolvedPeriodWindow.mapBuckets(from: windowStart, to: windowEnd, scale: scale, calendar: calendar) { cursor, plot in
+                let bucketSteps = normSteps[cursor] ?? 0
+                return EnergyPeriodBucket(
                     date: cursor,
                     plotDate: plot,
                     basalKcal: normBasal[cursor] ?? 0,
-                    activeKcal: normActive[cursor] ?? 0
-                ))
-                guard let next = calendar.date(byAdding: .hour, value: 1, to: cursor), next > cursor else { break }
-                cursor = next
-            }
-            return result
-
-        case .week, .month:
-            var normBasal: [Date: Double] = [:]
-            for (d, v) in basal where v.isFinite && v > 0 {
-                let day = calendar.startOfDay(for: d)
-                guard day >= windowStart, day < windowEnd else { continue }
-                normBasal[day, default: 0] += v
-            }
-            var normActive: [Date: Double] = [:]
-            for (d, v) in active where v.isFinite && v > 0 {
-                let day = calendar.startOfDay(for: d)
-                guard day >= windowStart, day < windowEnd else { continue }
-                normActive[day, default: 0] += v
-            }
-            var result: [EnergyPeriodBucket] = []
-            var cursor = windowStart
-            while cursor < windowEnd {
-                let plot = ComparisonMetricSummary.bucketPlotDate(
-                    bucketStart: cursor, scale: scale, windowStart: windowStart, windowEnd: windowEnd
+                    activeKcal: normActive[cursor] ?? 0,
+                    stepCount: bucketSteps > 0 ? bucketSteps : nil
                 )
-                result.append(EnergyPeriodBucket(
-                    date: cursor,
-                    plotDate: plot,
-                    basalKcal: normBasal[cursor] ?? 0,
-                    activeKcal: normActive[cursor] ?? 0
-                ))
-                guard let next = calendar.date(byAdding: .day, value: 1, to: cursor), next > cursor else { break }
-                cursor = next
             }
-            return result
+        }
 
-        case .year:
-            // Roll daily sums into monthly average daily Basal + Active kcal so every month
-            // renders on the intuitive ~2,400 kcal/day scale regardless of 28 vs 31 days.
-            var dailyByMonth: [Date: [Date: (basal: Double, active: Double)]] = [:]
-            for (d, v) in basal where v.isFinite && v > 0 {
+        // Roll daily sums into monthly average daily Basal + Active kcal and steps so every month
+        // renders on an intuitive daily scale regardless of 28 vs 31 days.
+        var dailyByMonth: [Date: [Date: (basal: Double, active: Double, steps: Double)]] = [:]
+        func addDaily(_ source: [Date: Double], field: Int) {
+            for (d, v) in source where v.isFinite && v > 0 {
                 let day = calendar.startOfDay(for: d)
                 guard day >= windowStart, day < windowEnd else { continue }
-                let m = calendar.date(from: calendar.dateComponents([.year, .month], from: day)) ?? day
-                var entry = dailyByMonth[m, default: [:]][day] ?? (0, 0)
-                entry.basal += v
+                let m = ComparisonMetricSummary.bucketStart(for: day, scale: .year, calendar: calendar)
+                var entry = dailyByMonth[m, default: [:]][day] ?? (0, 0, 0)
+                if field == 0 {
+                    entry.basal += v
+                } else if field == 1 {
+                    entry.active += v
+                } else {
+                    entry.steps += v
+                }
                 dailyByMonth[m, default: [:]][day] = entry
             }
-            for (d, v) in active where v.isFinite && v > 0 {
-                let day = calendar.startOfDay(for: d)
-                guard day >= windowStart, day < windowEnd else { continue }
-                let m = calendar.date(from: calendar.dateComponents([.year, .month], from: day)) ?? day
-                var entry = dailyByMonth[m, default: [:]][day] ?? (0, 0)
-                entry.active += v
-                dailyByMonth[m, default: [:]][day] = entry
-            }
+        }
+        addDaily(basal, field: 0)
+        addDaily(active, field: 1)
+        addDaily(steps, field: 2)
 
-            var result: [EnergyPeriodBucket] = []
-            var cursor = windowStart
-            while cursor < windowEnd {
-                let daysDict = dailyByMonth[cursor] ?? [:]
-                let allDays = daysDict.filter { ($0.value.basal + $0.value.active) > 0 }
-                let pool: [Date: (basal: Double, active: Double)]
-                if isCurrentOffset {
-                    let withoutToday = allDays.filter { !calendar.isDate($0.key, inSameDayAs: todayStart) }
-                    pool = withoutToday.isEmpty ? allDays : withoutToday
-                } else {
-                    pool = allDays
-                }
-                let avgB: Double
-                let avgA: Double
-                if !pool.isEmpty {
-                    let count = Double(pool.count)
-                    avgB = pool.values.reduce(0) { $0 + $1.basal } / count
-                    avgA = pool.values.reduce(0) { $0 + $1.active } / count
-                } else {
-                    avgB = 0
-                    avgA = 0
-                }
-                let plot = ComparisonMetricSummary.bucketPlotDate(
-                    bucketStart: cursor, scale: .year, windowStart: windowStart, windowEnd: windowEnd
-                )
-                result.append(EnergyPeriodBucket(
-                    date: cursor,
-                    plotDate: plot,
-                    basalKcal: avgB,
-                    activeKcal: avgA
-                ))
-                guard let next = calendar.date(byAdding: .month, value: 1, to: cursor), next > cursor else { break }
-                cursor = next
-            }
-            return result
+        return ResolvedPeriodWindow.mapBuckets(from: windowStart, to: windowEnd, scale: .year, calendar: calendar) { cursor, plot in
+            let monthDays = dailyByMonth[cursor] ?? [:]
+            let allEnergyDays = monthDays.filter { ($0.value.basal + $0.value.active) > 0 }
+            let energyPool: [Date: (basal: Double, active: Double, steps: Double)] = {
+                guard isCurrentOffset else { return allEnergyDays }
+                let withoutToday = allEnergyDays.filter { !calendar.isDate($0.key, inSameDayAs: todayStart) }
+                return withoutToday.isEmpty ? allEnergyDays : withoutToday
+            }()
+            let count = Double(energyPool.count)
+            let avgB = count > 0 ? (energyPool.values.reduce(0) { $0 + $1.basal } / count) : 0
+            let avgA = count > 0 ? (energyPool.values.reduce(0) { $0 + $1.active } / count) : 0
+
+            let allStepDays = monthDays.filter { $0.value.steps > 0 }
+            let stepPool: [Date: (basal: Double, active: Double, steps: Double)] = {
+                guard isCurrentOffset else { return allStepDays }
+                let withoutToday = allStepDays.filter { !calendar.isDate($0.key, inSameDayAs: todayStart) }
+                return withoutToday.isEmpty ? allStepDays : withoutToday
+            }()
+            let stepCount = Double(stepPool.count)
+            let avgSteps: Double? = stepCount > 0
+                ? (stepPool.values.reduce(0) { $0 + $1.steps } / stepCount)
+                : nil
+
+            return EnergyPeriodBucket(
+                date: cursor,
+                plotDate: plot,
+                basalKcal: avgB,
+                activeKcal: avgA,
+                stepCount: avgSteps
+            )
         }
     }
 }
@@ -1143,9 +1163,57 @@ struct SleepNightStageBucket: Identifiable, Equatable, Sendable {
     /// Union-merged total asleep hours (never exceeds `deep + core + rem`).
     let asleepHours: Double
     let recordedNights: Int
+    /// True when the winning sleep source recorded granular stages (Core/Deep/REM)
+    /// rather than coarse `.asleepUnspecified` intervals.
+    let hasGranularStages: Bool
+    /// Per-night average asleep hours contributed strictly by nights with granular stages
+    /// (equals `asleepHours` for single granular nights and `0` for coarse-only nights),
+    /// preventing coarse `.asleepUnspecified` nights from diluting `restorativeShare`.
+    let granularAsleepHours: Double
+
+    init(
+        date: Date,
+        plotDate: Date,
+        deepHours: Double,
+        coreHours: Double,
+        remHours: Double,
+        awakeHours: Double,
+        asleepHours: Double,
+        recordedNights: Int,
+        hasGranularStages: Bool = false,
+        granularAsleepHours: Double? = nil
+    ) {
+        self.date = date
+        self.plotDate = plotDate
+        self.deepHours = deepHours
+        self.coreHours = coreHours
+        self.remHours = remHours
+        self.awakeHours = awakeHours
+        self.asleepHours = asleepHours
+        self.recordedNights = recordedNights
+        self.hasGranularStages = hasGranularStages
+        self.granularAsleepHours = granularAsleepHours ?? (hasGranularStages ? asleepHours : 0)
+    }
 
     var totalInBedStageHours: Double {
         deepHours + coreHours + remHours + awakeHours
+    }
+
+    var restorativeShare: Double? {
+        guard hasGranularStages, granularAsleepHours > 0 else { return nil }
+        return (deepHours + remHours) / granularAsleepHours
+    }
+
+    var efficiency: Double? {
+        SleepScoreCalculator.efficiency(asleep: asleepHours, awake: awakeHours)
+    }
+
+    var sleepScore: Int? {
+        SleepScoreCalculator.score(
+            asleepHours: asleepHours,
+            restorativeShare: restorativeShare,
+            efficiency: efficiency
+        )
     }
 }
 
@@ -1165,19 +1233,43 @@ struct SleepPeriodComparisonSummary: Equatable, Sendable {
     let yAxisDomain: ClosedRange<Double>
     let hasAnyData: Bool
 
+    var averageSleepScore: Int? {
+        if let daySummary {
+            return daySummary.sleepScore
+        }
+        guard let avgSec = averageAsleepSeconds, avgSec > 0 else { return nil }
+        let recorded = buckets.filter { $0.asleepHours > 0 }
+        let totalGranularRestorativeHours = recorded.reduce(0.0) { acc, bucket in
+            guard bucket.hasGranularStages, bucket.granularAsleepHours > 0 else { return acc }
+            let weight = Double(max(1, bucket.recordedNights))
+            return acc + (bucket.deepHours + bucket.remHours) * weight
+        }
+        let totalGranularAsleepHours = recorded.reduce(0.0) { acc, bucket in
+            guard bucket.hasGranularStages, bucket.granularAsleepHours > 0 else { return acc }
+            let weight = Double(max(1, bucket.recordedNights))
+            return acc + bucket.granularAsleepHours * weight
+        }
+        let restorativeShare: Double? = totalGranularAsleepHours > 0
+            ? (totalGranularRestorativeHours / totalGranularAsleepHours)
+            : nil
+        let efficiency = SleepScoreCalculator.efficiency(
+            asleep: avgSec,
+            awake: averageAwakeSeconds
+        )
+        return SleepScoreCalculator.score(
+            asleepHours: avgSec / 3600.0,
+            restorativeShare: restorativeShare,
+            efficiency: efficiency
+        )
+    }
+
     func nearestBucket(to date: Date) -> SleepNightStageBucket? {
         let nonZero = buckets.filter { $0.asleepHours > 0 }
-        let pool = nonZero.isEmpty ? buckets : nonZero
-        return pool.min {
-            abs($0.plotDate.timeIntervalSince(date)) < abs($1.plotDate.timeIntervalSince(date))
-        }
+        return ResolvedPeriodWindow.nearestElement(in: nonZero.isEmpty ? buckets : nonZero, to: date, keyDate: \.plotDate)
     }
 
     func nearestComparison(to date: Date, maxDistance: TimeInterval) -> TimeSeriesBucketPoint? {
-        guard let best = comparisonPoints.min(by: {
-            abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date))
-        }) else { return nil }
-        return abs(best.date.timeIntervalSince(date)) <= maxDistance ? best : nil
+        ResolvedPeriodWindow.nearestElement(in: comparisonPoints, to: date, maxDistance: maxDistance, keyDate: \.date)
     }
 
     static func build(
@@ -1246,18 +1338,15 @@ struct SleepPeriodComparisonSummary: Equatable, Sendable {
             rawCompBuckets = []
         }
 
-        let alignedComp: [TimeSeriesBucketPoint] = rawCompBuckets.compactMap { b in
-            guard b.asleepHours > 0,
-                  let aligned = window.alignComparisonDate(b.plotDate, calendar: calendar) else {
-                return nil
-            }
+        let alignedComp = window.alignComparisonPoints(rawCompBuckets, calendar: calendar, sourceDate: \.plotDate) { b, aligned in
+            guard b.asleepHours > 0 else { return nil }
             return TimeSeriesBucketPoint(
                 date: aligned,
                 originalDate: b.plotDate,
                 value: b.asleepHours,
                 sampleCount: b.recordedNights
             )
-        }.sorted { $0.date < $1.date }
+        }
 
         let recordedPrimary = primaryBuckets.filter { $0.asleepHours > 0 }
         let recordedComp = rawCompBuckets.filter { $0.asleepHours > 0 }
@@ -1276,29 +1365,20 @@ struct SleepPeriodComparisonSummary: Equatable, Sendable {
             avgRem = (recordedPrimary.reduce(0) { $0 + $1.remHours } / n) * 3600.0
             avgAwake = (recordedPrimary.reduce(0) { $0 + $1.awakeHours } / n) * 3600.0
         } else {
-            pAvgSec = nil
-            avgDeep = 0
-            avgCore = 0
-            avgRem = 0
-            avgAwake = 0
+            (pAvgSec, avgDeep, avgCore, avgRem, avgAwake) = (nil, 0, 0, 0, 0)
         }
 
         let cAvgSec: TimeInterval? = recordedComp.isEmpty
             ? nil
             : ((recordedComp.reduce(0) { $0 + $1.asleepHours } / Double(recordedComp.count)) * 3600.0)
 
-        let deltaSec: TimeInterval?
-        if window.hasComparison {
-            if let pAvgSec, let cAvgSec {
-                deltaSec = pAvgSec - cAvgSec
-            } else {
-                deltaSec = nil
-            }
-        } else if recordedPrimary.count >= 2 {
-            deltaSec = (recordedPrimary.last!.asleepHours - recordedPrimary.first!.asleepHours) * 3600.0
-        } else {
-            deltaSec = nil
-        }
+        let (deltaSec, _) = ResolvedPeriodWindow.computeDelta(
+            hasComparison: window.hasComparison,
+            primaryValue: pAvgSec,
+            comparisonValue: cAvgSec,
+            intraPeriodFirst: recordedPrimary.count >= 2 ? recordedPrimary.first.map { $0.asleepHours * 3600.0 } : nil,
+            intraPeriodLast: recordedPrimary.count >= 2 ? recordedPrimary.last.map { $0.asleepHours * 3600.0 } : nil
+        )
 
         let maxPrimary = primaryBuckets.map(\.totalInBedStageHours).max() ?? 0
         let maxComp = alignedComp.map(\.value).max() ?? 0
@@ -1335,6 +1415,7 @@ struct SleepPeriodComparisonSummary: Equatable, Sendable {
             let remH: Double
             let awakeH: Double
             let asleepH: Double
+            let hasGranularStages: Bool
         }
 
         // Group raw samples by wake-morning day (+4h shift on interval midpoint so 20:00-23:59
@@ -1394,79 +1475,68 @@ struct SleepPeriodComparisonSummary: Equatable, Sendable {
                 .reduce(0.0) { $0 + $1.1.timeIntervalSince($1.0) } / 3600.0
             let sumAsleep = deepH + coreH + remH
             let scaleFactor = (sumAsleep > unionAsleepH && sumAsleep > 0) ? (unionAsleepH / sumAsleep) : 1.0
+            let hasGranular = chosen.contains { SleepStageKind.isGranularStage(categoryValue: $0.categoryValue) }
 
             nightlyByDay[wakeDay] = NightTotals(
                 deepH: deepH * scaleFactor,
                 coreH: coreH * scaleFactor,
                 remH: remH * scaleFactor,
                 awakeH: awakeH,
-                asleepH: unionAsleepH
+                asleepH: unionAsleepH,
+                hasGranularStages: hasGranular
             )
         }
 
         if scale == .year {
             var byMonth: [Date: [NightTotals]] = [:]
             for (day, totals) in nightlyByDay where totals.asleepH > 0 {
-                let m = calendar.date(from: calendar.dateComponents([.year, .month], from: day)) ?? day
+                let m = ComparisonMetricSummary.bucketStart(for: day, scale: .year, calendar: calendar)
                 byMonth[m, default: []].append(totals)
             }
-            var result: [SleepNightStageBucket] = []
-            var cursor = windowStart
-            while cursor < windowEnd {
+            return ResolvedPeriodWindow.mapBuckets(from: windowStart, to: windowEnd, scale: .year, calendar: calendar) { cursor, plot in
                 let nights = byMonth[cursor] ?? []
-                let plot = ComparisonMetricSummary.bucketPlotDate(
-                    bucketStart: cursor, scale: .year, windowStart: windowStart, windowEnd: windowEnd
-                )
-                if !nights.isEmpty {
-                    let c = Double(nights.count)
-                    result.append(SleepNightStageBucket(
-                        date: cursor,
-                        plotDate: plot,
-                        deepHours: nights.reduce(0) { $0 + $1.deepH } / c,
-                        coreHours: nights.reduce(0) { $0 + $1.coreH } / c,
-                        remHours: nights.reduce(0) { $0 + $1.remH } / c,
-                        awakeHours: nights.reduce(0) { $0 + $1.awakeH } / c,
-                        asleepHours: nights.reduce(0) { $0 + $1.asleepH } / c,
-                        recordedNights: nights.count
-                    ))
-                } else {
-                    result.append(SleepNightStageBucket(
+                guard !nights.isEmpty else {
+                    return SleepNightStageBucket(
                         date: cursor, plotDate: plot,
-                        deepHours: 0, coreHours: 0, remHours: 0, awakeHours: 0, asleepHours: 0, recordedNights: 0
-                    ))
+                        deepHours: 0, coreHours: 0, remHours: 0, awakeHours: 0, asleepHours: 0,
+                        recordedNights: 0, hasGranularStages: false, granularAsleepHours: 0
+                    )
                 }
-                guard let next = calendar.date(byAdding: .month, value: 1, to: cursor), next > cursor else { break }
-                cursor = next
-            }
-            return result
-        } else {
-            var result: [SleepNightStageBucket] = []
-            var cursor = windowStart
-            while cursor < windowEnd {
-                let plot = ComparisonMetricSummary.bucketPlotDate(
-                    bucketStart: cursor, scale: scale, windowStart: windowStart, windowEnd: windowEnd
+                let c = Double(nights.count)
+                return SleepNightStageBucket(
+                    date: cursor,
+                    plotDate: plot,
+                    deepHours: nights.reduce(0) { $0 + $1.deepH } / c,
+                    coreHours: nights.reduce(0) { $0 + $1.coreH } / c,
+                    remHours: nights.reduce(0) { $0 + $1.remH } / c,
+                    awakeHours: nights.reduce(0) { $0 + $1.awakeH } / c,
+                    asleepHours: nights.reduce(0) { $0 + $1.asleepH } / c,
+                    recordedNights: nights.count,
+                    hasGranularStages: nights.contains(where: \.hasGranularStages),
+                    granularAsleepHours: nights.reduce(0.0) { $0 + ($1.hasGranularStages ? $1.asleepH : 0.0) } / c
                 )
-                if let n = nightlyByDay[cursor] {
-                    result.append(SleepNightStageBucket(
-                        date: cursor,
-                        plotDate: plot,
-                        deepHours: n.deepH,
-                        coreHours: n.coreH,
-                        remHours: n.remH,
-                        awakeHours: n.awakeH,
-                        asleepHours: n.asleepH,
-                        recordedNights: n.asleepH > 0 ? 1 : 0
-                    ))
-                } else {
-                    result.append(SleepNightStageBucket(
-                        date: cursor, plotDate: plot,
-                        deepHours: 0, coreHours: 0, remHours: 0, awakeHours: 0, asleepHours: 0, recordedNights: 0
-                    ))
-                }
-                guard let next = calendar.date(byAdding: .day, value: 1, to: cursor), next > cursor else { break }
-                cursor = next
             }
-            return result
+        }
+
+        return ResolvedPeriodWindow.mapBuckets(from: windowStart, to: windowEnd, scale: scale, calendar: calendar) { cursor, plot in
+            guard let n = nightlyByDay[cursor] else {
+                return SleepNightStageBucket(
+                    date: cursor, plotDate: plot,
+                    deepHours: 0, coreHours: 0, remHours: 0, awakeHours: 0, asleepHours: 0,
+                    recordedNights: 0, hasGranularStages: false
+                )
+            }
+            return SleepNightStageBucket(
+                date: cursor,
+                plotDate: plot,
+                deepHours: n.deepH,
+                coreHours: n.coreH,
+                remHours: n.remH,
+                awakeHours: n.awakeH,
+                asleepHours: n.asleepH,
+                recordedNights: n.asleepH > 0 ? 1 : 0,
+                hasGranularStages: n.hasGranularStages
+            )
         }
     }
 }

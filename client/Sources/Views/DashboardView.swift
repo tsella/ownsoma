@@ -33,12 +33,16 @@ struct SyncHistoryIndex: Equatable, Sendable {
     let sortedMonths: [Date]
     let visibleTotalByMonth: [Date: Int]
     let countByMonthAndCategory: [Date: [String: Int]]
+    let totalByCategory: [String: Int]
+    let visibleTotal: Int
 
     static let empty = SyncHistoryIndex(
         visiblePoints: [],
         sortedMonths: [],
         visibleTotalByMonth: [:],
-        countByMonthAndCategory: [:]
+        countByMonthAndCategory: [:],
+        totalByCategory: [:],
+        visibleTotal: 0
     )
 
     static func build(from allPoints: [SyncDataPoint], selectedCategory: String?) -> SyncHistoryIndex {
@@ -46,12 +50,16 @@ struct SyncHistoryIndex: Equatable, Sendable {
         var visible: [SyncDataPoint] = []
         visible.reserveCapacity(allPoints.count)
         var visibleTotals: [Date: Int] = [:]
+        var categoryTotals: [String: Int] = [:]
+        var visibleSum = 0
 
         for point in allPoints {
             byMonthAndCat[point.date, default: [:]][point.type, default: 0] += point.count
+            categoryTotals[point.type, default: 0] += point.count
             if selectedCategory == nil || point.type == selectedCategory {
                 visible.append(point)
                 visibleTotals[point.date, default: 0] += point.count
+                visibleSum += point.count
             }
         }
 
@@ -60,7 +68,9 @@ struct SyncHistoryIndex: Equatable, Sendable {
             visiblePoints: visible,
             sortedMonths: months,
             visibleTotalByMonth: visibleTotals,
-            countByMonthAndCategory: byMonthAndCat
+            countByMonthAndCategory: byMonthAndCat,
+            totalByCategory: categoryTotals,
+            visibleTotal: visibleSum
         )
     }
 
@@ -96,22 +106,31 @@ struct DashboardView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("lastSyncTimestamp") private var storedLastSync: Double = 0.0
     @AppStorage("cardCollapsed_syncHistory") private var isCollapsed = false
+    @ObservedObject private var designSystem = DesignSystemStore.shared
     @EnvironmentObject var healthQueryManager: HealthQueryManager
     @EnvironmentObject var serverDiscoveryManager: ServerDiscoveryManager
     @EnvironmentObject var syncEngine: SyncEngine
     @AppStorage("customServerURL") private var customServerURL = ""
 
-    @State private var syncData: [SyncDataPoint]
-    @State private var dailySyncData: [SyncDataPoint]
-    @State private var index: SyncHistoryIndex
-    @State private var serverTotalRecords: Int
+    @State private var syncData: [SyncDataPoint] = []
+    @State private var dailySyncData: [SyncDataPoint] = []
+    @State private var index: SyncHistoryIndex = .empty
+    @State private var serverTotalRecords: Int = 0
     @State private var selectedMonth: Date?
     @State private var selectedCategory: String?
     @State private var isAllTimeMode = true
-    @State private var scale: ChartTimeScale = .month
-    @State private var periodOffset: Int = 0
-    @State private var comparisonMode: PeriodComparisonMode = .off
+    @State private var explorer = PeriodExplorerState<PeriodSyncView>(scale: .month)
+    private struct PeriodViewCacheKey: Equatable {
+        let requestKey: PeriodExplorerState<PeriodSyncView>.RequestKey
+        let selectedCategory: String?
+        let syncCount: Int
+        let dailyCount: Int
+    }
+
     @State private var selectedPeriodBucketDate: Date?
+    @State private var cachedPeriodViewKey: PeriodViewCacheKey?
+    @State private var cachedServerCanonical: String?
+    @State private var hasLoadedDiskCache = false
     @State private var fetchTask: Task<Void, Never>?
     @State private var dailyFetchTask: Task<Void, Never>?
     @State private var fetchGuard = FetchGenerationGuard()
@@ -119,7 +138,8 @@ struct DashboardView: View {
 
     private static let cacheKey = "dashboard_cache_months"
     private static let dailyCacheKey = "dashboard_cache_days"
-    private static let categories = ["Heart Rate", "Steps", "Sleep", "Workouts"]
+    private static let cacheServerKey = "dashboard_cache_server_url"
+    private static let baseCategories = ["Heart Rate", "Steps", "Sleep", "Workouts"]
 
     private static let monthLabelFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -128,136 +148,169 @@ struct DashboardView: View {
         return formatter
     }()
 
-    init() {
-        if let cachedData = UserDefaults.standard.data(forKey: Self.cacheKey),
-           let response = try? JSONDecoder().decode(ServerStatsResponse.self, from: cachedData) {
-            let points = Self.buildPoints(from: response.stats, localMidnight: false)
-            _syncData = State(initialValue: points)
-            _index = State(initialValue: SyncHistoryIndex.build(from: points, selectedCategory: nil))
-            let cachedTotal = response.totalRecords ?? points.reduce(0) { $0 + $1.count }
-            _serverTotalRecords = State(initialValue: cachedTotal)
-        } else {
-            _syncData = State(initialValue: [])
-            _index = State(initialValue: .empty)
-            _serverTotalRecords = State(initialValue: 0)
-        }
+    init() {}
 
-        if let cachedDaily = UserDefaults.standard.data(forKey: Self.dailyCacheKey),
-           let dailyResp = try? JSONDecoder().decode(ServerStatsResponse.self, from: cachedDaily) {
-            _dailySyncData = State(initialValue: Self.buildPoints(from: dailyResp.stats, localMidnight: true))
-        } else {
-            _dailySyncData = State(initialValue: [])
-        }
+    private var resolvedServerCanonical: String? {
+        ServerResolver.resolve(
+            override: customServerURL,
+            discovered: serverDiscoveryManager.activeServerURL
+        ).map(ServerResolver.canonical)
     }
 
-    private var resolvedWindow: ResolvedPeriodWindow {
-        ResolvedPeriodWindow.resolve(
-            scale: scale,
-            periodOffset: periodOffset,
-            comparison: comparisonMode
+    private func displayedCategories(periodView: PeriodSyncView?) -> [String] {
+        var cats = Self.baseCategories
+        let otherCount = isAllTimeMode
+            ? (index.totalByCategory["Other"] ?? 0)
+            : (periodView?.totalByCategory["Other"] ?? 0)
+        if otherCount > 0 || selectedCategory == "Other" {
+            cats.append("Other")
+        }
+        return cats
+    }
+
+    private var currentPeriodViewKey: PeriodViewCacheKey {
+        PeriodViewCacheKey(
+            requestKey: explorer.requestKey,
+            selectedCategory: selectedCategory,
+            syncCount: syncData.count,
+            dailyCount: dailySyncData.count
         )
     }
 
     var body: some View {
-        let window = resolvedWindow
-        let periodView = isAllTimeMode ? nil : buildPeriodSyncView(window: window)
+        let window = explorer.resolvedWindow
+        let periodView: PeriodSyncView? = {
+            guard !isAllTimeMode else { return nil }
+            if let cached = explorer.summary, cachedPeriodViewKey == currentPeriodViewKey {
+                return cached
+            }
+            return buildPeriodSyncView(window: window)
+        }()
 
         CollapsibleCard(isCollapsed: $isCollapsed, accessibilityTitle: "Sync History") {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Image(systemName: "chart.bar.fill")
-                        .font(.subheadline)
-                        .foregroundColor(AppTheme.Colors.teal)
-                    Text("Sync History")
-                        .font(.system(.headline, design: .rounded))
-                        .foregroundColor(.primary)
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                DesignCardHeader(title: "Sync History")
 
                 if isAllTimeMode, let selectedMonth {
-                    Text("\(Self.monthLabelFormatter.string(from: selectedMonth))\(selectedCategory.map { " · \($0)" } ?? "")")
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(AppTheme.Colors.teal)
+                    Text("\(Self.monthLabelFormatter.string(from: selectedMonth).uppercased())\(selectedCategory.map { " · \($0.uppercased())" } ?? "")")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(0.6)
+                        .foregroundColor(AppTheme.Colors.tealText)
                         .monospacedDigit()
                 } else if !isAllTimeMode, let scrubDate = selectedPeriodBucketDate {
-                    let lbl = MultiScaleComparisonLineChart.formatPointDate(scrubDate, scale: scale)
-                    Text("\(lbl)\(selectedCategory.map { " · \($0)" } ?? "")")
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(AppTheme.Colors.teal)
+                    let lbl = MultiScaleComparisonLineChart.formatPointDate(scrubDate, scale: explorer.scale)
+                    Text("\(lbl.uppercased())\(selectedCategory.map { " · \($0.uppercased())" } ?? "")")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(0.6)
+                        .foregroundColor(AppTheme.Colors.tealText)
                         .monospacedDigit()
                 } else if !isAllTimeMode {
-                    Text("\(window.primaryLabel)\(selectedCategory.map { " · \($0)" } ?? "")")
-                        .font(.caption)
+                    Text("\(window.primaryLabel.uppercased())\(selectedCategory.map { " · \($0.uppercased())" } ?? "")")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(0.6)
                         .foregroundColor(.secondary)
                         .monospacedDigit()
+                } else if let selectedCategory {
+                    Text("\(selectedCategory.uppercased()) · ALL TIME")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(0.6)
+                        .foregroundColor(AppTheme.Colors.tealText)
                 } else {
                     syncStatusSubtitle
                 }
             }
         } headerTrailing: {
-            Text(Self.formatCount(displayedHeaderCount(periodView: periodView)))
-                .font(.system(.title3, design: .rounded).weight(.bold))
-                .foregroundColor(AppTheme.Colors.teal)
-                .monospacedDigit()
-                .padding(.top, 1)
-                .animation(AppTheme.Animations.readoutUpdate, value: selectedMonth)
+            DesignHeaderBadge(
+                text: Self.formatCount(displayedHeaderCount(periodView: periodView)),
+                unit: "records",
+                tint: AppTheme.Colors.teal,
+                textColor: AppTheme.Colors.tealText
+            )
+            .animation(AppTheme.Animations.readoutUpdate, value: selectedMonth)
+            .animation(AppTheme.Animations.readoutUpdate, value: selectedPeriodBucketDate)
         } content: {
             syncScaleBar(window: window, periodView: periodView)
 
-            if isAllTimeMode {
-                if index.visiblePoints.isEmpty {
-                    Text("No sync history available yet.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 48)
+            Group {
+                if isAllTimeMode {
+                    if index.visiblePoints.isEmpty {
+                        Text("No sync history available yet.")
+                            .font(.subheadline)
+                            .foregroundColor(AppTheme.Colors.inkSecondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 48)
+                    } else {
+                        syncHistoryChart
+                            .frame(height: 215)
+                    }
+                } else if let periodView, (!periodView.bars.isEmpty || !periodView.comparisonPoints.isEmpty) {
+                    periodSyncChart(periodView: periodView, window: window)
+                        .frame(height: 205)
                 } else {
-                    syncHistoryChart
-                        .frame(height: 215)
+                    Text("No synced records in \(window.primaryLabel.lowercased()).")
+                        .font(.subheadline)
+                        .foregroundColor(AppTheme.Colors.inkSecondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 44)
                 }
-            } else if let periodView, (!periodView.bars.isEmpty || !periodView.comparisonPoints.isEmpty) {
-                periodSyncChart(periodView: periodView, window: window)
-                    .frame(height: 205)
-            } else {
-                Text("No synced records in \(window.primaryLabel.lowercased()).")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 44)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 12)
+            .background(
+                RoundedRectangle(cornerRadius: AppTheme.Layout.insetCornerRadius, style: .continuous)
+                    .fill(AppTheme.Colors.insetSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AppTheme.Layout.insetCornerRadius, style: .continuous)
+                    .strokeBorder(AppTheme.Colors.cardBorder, lineWidth: 1)
+            )
 
-            HStack(spacing: 8) {
-                ForEach(Self.categories, id: \.self) { type in
+            HStack(spacing: 6) {
+                ForEach(displayedCategories(periodView: periodView), id: \.self) { type in
                     categoryPill(for: type, periodView: periodView)
                 }
             }
-            .padding(.top, 2)
+        }
+        .task {
+            await loadDiskCacheIfNeeded()
         }
         .onChange(of: isAllTimeMode) { _, isAll in
             selectedMonth = nil
             selectedPeriodBucketDate = nil
+            rebuildPeriodSyncViewIfNeeded()
             if !isAll {
                 ensureDailyStatsLoaded()
             }
         }
-        .onChange(of: scale) {
+        .onChange(of: explorer.requestKey) { oldKey, newKey in
             selectedPeriodBucketDate = nil
-            if !isAllTimeMode && scale != .year {
+            rebuildPeriodSyncViewIfNeeded()
+            if !isAllTimeMode && newKey.scale != .year && oldKey.scale != newKey.scale {
                 ensureDailyStatsLoaded()
             }
         }
-        .onChange(of: periodOffset) {
-            selectedPeriodBucketDate = nil
+        .onChange(of: selectedCategory) {
+            rebuildPeriodSyncViewIfNeeded()
+        }
+        .onChange(of: syncData) {
+            rebuildPeriodSyncViewIfNeeded()
+        }
+        .onChange(of: dailySyncData) {
+            rebuildPeriodSyncViewIfNeeded()
         }
         .onAppear {
             lastRefreshCount = healthQueryManager.totalRecordsSynced
+            syncServerScopeIfNeeded()
             refreshData()
         }
         .onChange(of: customServerURL) {
+            syncServerScopeIfNeeded()
             refreshData()
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .active:
+                syncServerScopeIfNeeded()
                 refreshData()
             case .background:
                 cancelRefresh()
@@ -281,6 +334,7 @@ struct DashboardView: View {
             }
         }
         .onChange(of: serverDiscoveryManager.activeServerURL) { _, newURL in
+            syncServerScopeIfNeeded()
             if newURL != nil {
                 refreshData()
             }
@@ -340,25 +394,14 @@ struct DashboardView: View {
                 AxisValueLabel(anchor: .top) {
                     if let date = value.as(Date.self) {
                         Text(date.formatted(.dateTime.year()))
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .font(.system(size: 10, weight: .medium, design: AppTheme.Typography.fontDesign))
                             .foregroundColor(.secondary)
                     }
                 }
             }
         }
         .chartYAxis {
-            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: AppTheme.Layout.gridStroke)
-                    .foregroundStyle(AppTheme.Colors.gridLine)
-                AxisValueLabel {
-                    if let count = value.as(Int.self) {
-                        Text(Self.formatCount(count))
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                    }
-                }
-            }
+            MultiScaleComparisonLineChart.trailingYAxis(format: Self.formatCount)
         }
         .chartLegend(.hidden)
         .chartOverlay { proxy in
@@ -383,6 +426,9 @@ struct DashboardView: View {
     }
 
     private func categoryPill(for type: String, periodView: PeriodSyncView?) -> some View {
+        let activeDesign = designSystem.activeDesign
+        let fontDesign = AppTheme.Typography.fontDesign(for: activeDesign)
+        let pillRadius = AppTheme.Layout.insetCornerRadius
         let color = AppTheme.Colors.syncCategoryColor(for: type)
         let isSoloed = (selectedCategory == type)
         let isDimmed = (selectedCategory != nil && !isSoloed)
@@ -405,32 +451,34 @@ struct DashboardView: View {
             }
         } label: {
             VStack(spacing: 2) {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Circle()
                         .fill(color)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 6, height: 6)
                     Text(shortName)
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundColor(.primary)
+                        .font(.system(size: 10.5, weight: .semibold, design: fontDesign))
+                        .foregroundColor(AppTheme.Colors.inkPrimary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
 
                 if let pillCount, pillCount > 0 {
                     Text(Self.formatCount(pillCount))
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundColor(.secondary)
+                        .font(.system(size: 10, weight: .semibold, design: fontDesign))
+                        .foregroundColor(AppTheme.Colors.inkSecondary)
                         .monospacedDigit()
+                        .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 7)
             .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: AppTheme.Layout.chipCornerRadius, style: .continuous)
-                    .fill(isSoloed ? color.opacity(0.16) : AppTheme.Colors.insetSurface)
+                RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
+                    .fill(isSoloed ? color.opacity(0.15) : AppTheme.Colors.insetSurface)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: AppTheme.Layout.chipCornerRadius, style: .continuous)
+                RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
                     .strokeBorder(isSoloed ? color.opacity(0.45) : AppTheme.Colors.cardBorder, lineWidth: 1)
             )
             .opacity(isDimmed ? 0.45 : 1.0)
@@ -450,11 +498,46 @@ struct DashboardView: View {
         let comparisonTotal: Int?
         let comparisonPoints: [TimeSeriesBucketPoint]
         let yMax: Int
+
+        /// Binary search for the bucket date closest to `date` in O(log B).
+        func nearestBucketDate(to date: Date) -> Date? {
+            guard !sortedBucketDates.isEmpty else { return nil }
+            var low = 0
+            var high = sortedBucketDates.count - 1
+            while low < high {
+                let mid = (low + high) / 2
+                if sortedBucketDates[mid] < date {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            if low == 0 { return sortedBucketDates[0] }
+            let before = sortedBucketDates[low - 1]
+            let after = sortedBucketDates[low]
+            return abs(before.timeIntervalSince(date)) <= abs(after.timeIntervalSince(date)) ? before : after
+        }
+    }
+
+    private func rebuildPeriodSyncViewIfNeeded() {
+        if isAllTimeMode {
+            explorer.clearSummary()
+            cachedPeriodViewKey = nil
+        } else {
+            explorer.summary = buildPeriodSyncView(window: explorer.resolvedWindow)
+            cachedPeriodViewKey = currentPeriodViewKey
+        }
     }
 
     private func displayedHeaderCount(periodView: PeriodSyncView?) -> Int {
         if isAllTimeMode {
-            return selectedMonth.map(index.total(for:)) ?? max(healthQueryManager.totalRecordsSynced, serverTotalRecords)
+            if let selectedMonth {
+                return index.total(for: selectedMonth)
+            }
+            if selectedCategory != nil {
+                return index.visibleTotal
+            }
+            return max(healthQueryManager.totalRecordsSynced, serverTotalRecords)
         }
         if let scrub = selectedPeriodBucketDate, let bucketVal = periodView?.totalByBucket[scrub] {
             return bucketVal
@@ -464,215 +547,30 @@ struct DashboardView: View {
 
     @ViewBuilder
     private func syncScaleBar(window: ResolvedPeriodWindow, periodView: PeriodSyncView?) -> some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                HStack(spacing: 3) {
-                    Button {
-                        withAnimation(AppTheme.Animations.chartUpdate) {
-                            isAllTimeMode = true
-                        }
-                    } label: {
-                        Text("All")
-                            .font(.system(size: 11.5, weight: isAllTimeMode ? .bold : .semibold, design: .rounded))
-                            .foregroundColor(isAllTimeMode ? .white : .secondary)
-                            .frame(width: 34, height: 26)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(isAllTimeMode ? AppTheme.Colors.teal : Color.clear)
-                            )
-                    }
-                    .buttonStyle(.plain)
-
-                    ForEach(ChartTimeScale.allCases) { item in
-                        let selected = (!isAllTimeMode && scale == item)
-                        Button {
-                            withAnimation(AppTheme.Animations.chartUpdate) {
-                                isAllTimeMode = false
-                                scale = item
-                                periodOffset = 0
-                                comparisonMode = comparisonMode.normalized(for: item)
-                            }
-                        } label: {
-                            Text(item.shortLabel)
-                                .font(.system(size: 11.5, weight: selected ? .bold : .semibold, design: .rounded))
-                                .foregroundColor(selected ? .white : .secondary)
-                                .frame(width: 28, height: 26)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(selected ? AppTheme.Colors.teal : Color.clear)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(3)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(AppTheme.Colors.insetSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(AppTheme.Colors.cardBorder, lineWidth: 1)
-                )
-
-                Spacer(minLength: 4)
-
-                syncCompareMenu
+        let deltaInfo: (text: String, textColor: Color, fillColor: Color)? = {
+            guard window.hasComparison,
+                  let compTotal = periodView?.comparisonTotal,
+                  let pTotal = periodView?.primaryTotal,
+                  let compShort = window.comparisonShortLabel else {
+                return nil
             }
+            let diff = pTotal - compTotal
+            let sign = diff > 0 ? "+" : (diff < 0 ? "-" : "")
+            let text = "\(sign)\(Self.formatCount(abs(diff))) vs \(compShort)"
+            let fillColor: Color = diff > 0 ? AppTheme.Colors.emerald : (diff < 0 ? AppTheme.Colors.coral : AppTheme.Colors.inkSecondary)
+            let textColor: Color = diff > 0 ? AppTheme.Colors.tealText : (diff < 0 ? AppTheme.Colors.coralText : AppTheme.Colors.inkSecondary)
+            return (text, textColor, fillColor)
+        }()
 
-            if !isAllTimeMode {
-                HStack(spacing: 6) {
-                    Button {
-                        withAnimation(AppTheme.Animations.chartUpdate) {
-                            periodOffset -= 1
-                        }
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.primary.opacity(0.8))
-                            .frame(width: 26, height: 24)
-                            .background(AppTheme.Colors.insetSurface)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        guard periodOffset < 0 else { return }
-                        withAnimation(AppTheme.Animations.chartUpdate) {
-                            periodOffset = 0
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(window.primaryLabel)
-                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                                .foregroundColor(.primary)
-                                .monospacedDigit()
-                                .lineLimit(1)
-                            if periodOffset < 0 {
-                                Image(systemName: "arrow.uturn.right")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundColor(AppTheme.Colors.teal)
-                            }
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(periodOffset == 0)
-
-                    Button {
-                        guard periodOffset < 0 else { return }
-                        withAnimation(AppTheme.Animations.chartUpdate) {
-                            periodOffset = min(0, periodOffset + 1)
-                        }
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(periodOffset < 0 ? .primary.opacity(0.8) : .secondary.opacity(0.35))
-                            .frame(width: 26, height: 24)
-                            .background(AppTheme.Colors.insetSurface)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(periodOffset >= 0)
-
-                    Spacer(minLength: 4)
-
-                    if window.hasComparison,
-                       let compTotal = periodView?.comparisonTotal,
-                       let pTotal = periodView?.primaryTotal,
-                       let compShort = window.comparisonShortLabel {
-                        let diff = pTotal - compTotal
-                        let sign = diff > 0 ? "+" : (diff < 0 ? "-" : "")
-                        let badge = "\(sign)\(Self.formatCount(abs(diff))) vs \(compShort)"
-                        let badgeColor: Color = diff > 0 ? AppTheme.Colors.emerald : (diff < 0 ? AppTheme.Colors.coral : .secondary)
-                        Text(badge)
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(badgeColor)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(badgeColor.opacity(0.13)))
-                    }
-                }
-            }
-        }
-    }
-
-    private var syncCompareMenu: some View {
-        let effective = isAllTimeMode ? PeriodComparisonMode.off : comparisonMode.normalized(for: scale)
-        let active = effective != .off
-
-        return Menu {
-            Section("Period Comparison") {
-                Button("Off") {
-                    withAnimation(AppTheme.Animations.chartUpdate) {
-                        comparisonMode = .off
-                    }
-                }
-                Button(isAllTimeMode ? "Month over Month" : PeriodComparisonMode.previousPeriod.menuTitle(for: scale)) {
-                    withAnimation(AppTheme.Animations.chartUpdate) {
-                        if isAllTimeMode {
-                            isAllTimeMode = false
-                            scale = .month
-                            periodOffset = 0
-                        }
-                        comparisonMode = .previousPeriod
-                    }
-                }
-                if isAllTimeMode || scale.supportsSamePeriodLastYear {
-                    Button("Same Period Last Year") {
-                        withAnimation(AppTheme.Animations.chartUpdate) {
-                            if isAllTimeMode {
-                                isAllTimeMode = false
-                                scale = .month
-                                periodOffset = 0
-                            }
-                            comparisonMode = .samePeriodLastYear
-                        }
-                    }
-                }
-            }
-            Section("Quick Presets") {
-                Button {
-                    withAnimation(AppTheme.Animations.chartUpdate) {
-                        isAllTimeMode = false
-                        scale = .month
-                        periodOffset = -1
-                        comparisonMode = .samePeriodLastYear
-                    }
-                } label: {
-                    Label("Last Month vs Year Ago", systemImage: "calendar.badge.clock")
-                }
-                Button {
-                    withAnimation(AppTheme.Animations.chartUpdate) {
-                        isAllTimeMode = false
-                        scale = .week
-                        periodOffset = 0
-                        comparisonMode = .previousPeriod
-                    }
-                } label: {
-                    Label("This Week vs Last Week", systemImage: "chart.line.uptrend.xyaxis")
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.left.arrow.right")
-                    .font(.system(size: 10, weight: .semibold))
-                Text(effective.badgeLabel(for: scale))
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .opacity(0.75)
-            }
-            .foregroundColor(active ? AppTheme.Colors.teal : .secondary)
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background(Capsule().fill(active ? AppTheme.Colors.teal.opacity(0.15) : AppTheme.Colors.insetSurface))
-            .overlay(Capsule().strokeBorder(active ? AppTheme.Colors.teal.opacity(0.45) : AppTheme.Colors.cardBorder, lineWidth: 1))
-        }
+        PeriodComparisonBar(
+            state: $explorer,
+            window: window,
+            accent: AppTheme.Colors.teal,
+            deltaBadgeText: deltaInfo?.text,
+            deltaBadgeColor: deltaInfo?.textColor ?? .secondary,
+            deltaBadgeFillColor: deltaInfo?.fillColor,
+            isAllTimeSelected: $isAllTimeMode
+        )
     }
 
     private func buildPeriodSyncView(window: ResolvedPeriodWindow) -> PeriodSyncView {
@@ -781,25 +679,11 @@ struct DashboardView: View {
                 .cornerRadius(4)
             }
 
-            if periodView.comparisonPoints.count >= 2 {
-                ForEach(periodView.comparisonPoints) { comp in
-                    LineMark(
-                        x: .value("Date", comp.date),
-                        y: .value("Comparison", comp.value),
-                        series: .value("Overlay", "Comparison")
-                    )
-                    .foregroundStyle(AppTheme.Colors.slateTeal.opacity(0.85))
-                    .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round, dash: [5, 4]))
-                    .interpolationMethod(.catmullRom)
-                }
-            } else if periodView.comparisonPoints.count == 1, let only = periodView.comparisonPoints.first {
-                PointMark(
-                    x: .value("Date", only.date),
-                    y: .value("Comparison", only.value)
-                )
-                .foregroundStyle(AppTheme.Colors.slateTeal)
-                .symbolSize(40)
-            }
+            MultiScaleComparisonLineChart.comparisonOverlayMarks(
+                points: periodView.comparisonPoints,
+                tint: AppTheme.Colors.slateTeal,
+                pointSymbolSize: 40
+            )
         }
         .chartXScale(domain: window.xAxisDomain)
         .chartYScale(domain: 0...periodView.yMax)
@@ -809,7 +693,7 @@ struct DashboardView: View {
                     AxisValueLabel(centered: true) {
                         if let d = value.as(Date.self) {
                             Text(d.formatted(.dateTime.month(.abbreviated).day()))
-                                .font(.system(size: 10, weight: .medium, design: .rounded))
+                                .font(.system(size: 10, weight: .medium, design: AppTheme.Typography.fontDesign))
                                 .foregroundColor(.secondary)
                         }
                     }
@@ -819,27 +703,14 @@ struct DashboardView: View {
             }
         }
         .chartYAxis {
-            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: AppTheme.Layout.gridStroke)
-                    .foregroundStyle(AppTheme.Colors.gridLine)
-                AxisValueLabel {
-                    if let count = value.as(Int.self) {
-                        Text(Self.formatCount(count))
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                    }
-                }
-            }
+            MultiScaleComparisonLineChart.trailingYAxis(format: Self.formatCount)
         }
         .chartLegend(.hidden)
         .chartOverlay { proxy in
             DateChartScrubOverlay(
                 proxy: proxy,
                 onScrubDate: { date in
-                    let nearest = periodView.sortedBucketDates.min {
-                        abs($0.timeIntervalSince(date)) < abs($1.timeIntervalSince(date))
-                    }
+                    let nearest = periodView.nearestBucketDate(to: date)
                     if nearest != selectedPeriodBucketDate {
                         selectedPeriodBucketDate = nearest
                     }
@@ -866,6 +737,87 @@ struct DashboardView: View {
         }
     }
 
+    private func syncServerScopeIfNeeded() {
+        let current = resolvedServerCanonical
+        if let previous = cachedServerCanonical, let current, previous != current {
+            clearCachedDashboardState()
+        }
+        if let current {
+            cachedServerCanonical = current
+        }
+    }
+
+    private func clearCachedDashboardState() {
+        dailyFetchTask?.cancel()
+        dailyFetchTask = nil
+        syncData = []
+        dailySyncData = []
+        index = .empty
+        serverTotalRecords = 0
+        selectedMonth = nil
+        selectedPeriodBucketDate = nil
+        explorer.clearSummary()
+        UserDefaults.standard.removeObject(forKey: Self.cacheKey)
+        UserDefaults.standard.removeObject(forKey: Self.dailyCacheKey)
+        UserDefaults.standard.removeObject(forKey: Self.cacheServerKey)
+    }
+
+    private func loadDiskCacheIfNeeded() async {
+        guard !hasLoadedDiskCache else { return }
+        hasLoadedDiskCache = true
+
+        let targetCanonical = resolvedServerCanonical
+        let storedCanonical = UserDefaults.standard.string(forKey: Self.cacheServerKey)
+        if let targetCanonical, let storedCanonical, targetCanonical != storedCanonical {
+            clearCachedDashboardState()
+            cachedServerCanonical = targetCanonical
+            return
+        }
+        if cachedServerCanonical == nil {
+            cachedServerCanonical = targetCanonical ?? storedCanonical
+        }
+
+        let monthsData = UserDefaults.standard.data(forKey: Self.cacheKey)
+        let daysData = UserDefaults.standard.data(forKey: Self.dailyCacheKey)
+        guard monthsData != nil || daysData != nil else { return }
+
+        let activeCategory = selectedCategory
+        let decoded: ([SyncDataPoint]?, SyncHistoryIndex?, Int?, [SyncDataPoint]?) = await Task.detached(priority: .utility) {
+            var mPoints: [SyncDataPoint]?
+            var mIndex: SyncHistoryIndex?
+            var mTotal: Int?
+            if let monthsData,
+               let response = try? JSONDecoder().decode(ServerStatsResponse.self, from: monthsData) {
+                let pts = Self.buildPoints(from: response.stats, localMidnight: false)
+                mPoints = pts
+                mIndex = SyncHistoryIndex.build(from: pts, selectedCategory: activeCategory)
+                mTotal = response.totalRecords ?? pts.reduce(0) { $0 + $1.count }
+            }
+            var dPoints: [SyncDataPoint]?
+            if let daysData,
+               let dailyResp = try? JSONDecoder().decode(ServerStatsResponse.self, from: daysData) {
+                dPoints = Self.buildPoints(from: dailyResp.stats, localMidnight: true)
+            }
+            return (mPoints, mIndex, mTotal, dPoints)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        guard resolvedServerCanonical == targetCanonical,
+              cachedServerCanonical == (targetCanonical ?? storedCanonical) else { return }
+        // Only apply disk cache if live fetch hasn't already populated newer data.
+        if syncData.isEmpty, let pts = decoded.0, let idx = decoded.1, let total = decoded.2 {
+            syncData = pts
+            index = (selectedCategory == activeCategory)
+                ? idx
+                : SyncHistoryIndex.build(from: pts, selectedCategory: selectedCategory)
+            serverTotalRecords = total
+        }
+        if dailySyncData.isEmpty, let dPts = decoded.3 {
+            dailySyncData = dPts
+        }
+        rebuildPeriodSyncViewIfNeeded()
+    }
+
     private func cancelRefresh() {
         _ = fetchGuard.beginNext()
         fetchTask?.cancel()
@@ -876,12 +828,14 @@ struct DashboardView: View {
 
     private func refreshData() {
         fetchTask?.cancel()
+        dailyFetchTask?.cancel()
+        dailyFetchTask = nil
         let generation = fetchGuard.beginNext()
         fetchTask = Task { @MainActor in
             await Task.yield()
             await fetchDashboardStats(generation: generation)
         }
-        if !isAllTimeMode && scale != .year {
+        if !isAllTimeMode && explorer.scale != .year {
             ensureDailyStatsLoaded()
         }
     }
@@ -889,11 +843,12 @@ struct DashboardView: View {
     private func ensureDailyStatsLoaded() {
         dailyFetchTask?.cancel()
         dailyFetchTask = Task { @MainActor in
+            guard let serverURL = ServerResolver.resolve(
+                override: customServerURL,
+                discovered: serverDiscoveryManager.activeServerURL
+            ) else { return }
             let apiKey = ServerResolver.loadApiKey()
-            guard !apiKey.isEmpty,
-                  let serverURL = ServerResolver.resolve(
-                      override: customServerURL,
-                      discovered: serverDiscoveryManager.activeServerURL) else { return }
+            guard !apiKey.isEmpty else { return }
             let deviceId = ServerResolver.loadOrCreateDeviceId()
             do {
                 let data = try await syncEngine.fetchStats(
@@ -911,25 +866,35 @@ struct DashboardView: View {
                     return Self.buildPoints(from: resp.stats, localMidnight: true)
                 }.value
                 guard !Task.isCancelled, let decoded else { return }
+                let canonical = ServerResolver.canonical(serverURL)
+                guard resolvedServerCanonical == canonical else { return }
                 UserDefaults.standard.set(data, forKey: Self.dailyCacheKey)
+                UserDefaults.standard.set(canonical, forKey: Self.cacheServerKey)
+                cachedServerCanonical = canonical
                 if decoded != dailySyncData {
                     withAnimation(AppTheme.Animations.chartUpdate) {
                         dailySyncData = decoded
                     }
                 }
             } catch {
-                // Keep any cached dailySyncData on transient errors.
+                if !(error is CancellationError) {
+                    DataDonorLogger.shared.log(
+                        "Dashboard daily stats fetch failed (\(DataDonorLogger.sanitizedErrorTag(error)))",
+                        level: .warn
+                    )
+                }
             }
         }
     }
 
     @MainActor
     private func fetchDashboardStats(generation: Int) async {
+        guard let serverURL = ServerResolver.resolve(
+            override: customServerURL,
+            discovered: serverDiscoveryManager.activeServerURL
+        ) else { return }
         let apiKey = ServerResolver.loadApiKey()
-        guard !apiKey.isEmpty,
-              let serverURL = ServerResolver.resolve(
-                  override: customServerURL,
-                  discovered: serverDiscoveryManager.activeServerURL) else { return }
+        guard !apiKey.isEmpty else { return }
         let deviceId = ServerResolver.loadOrCreateDeviceId()
 
         do {
@@ -968,26 +933,69 @@ struct DashboardView: View {
             }
 
             let resolvedTotal = reportedTotal ?? newPoints.reduce(0) { $0 + $1.count }
+            let canonical = ServerResolver.canonical(serverURL)
             UserDefaults.standard.set(data, forKey: Self.cacheKey)
+            UserDefaults.standard.set(canonical, forKey: Self.cacheServerKey)
+            cachedServerCanonical = canonical
             applyUpdatedData(points: newPoints, index: newIndex, serverTotal: resolvedTotal, animated: true)
         } catch {
             if !(error is CancellationError) {
-                print("Dashboard fetch failed: \(error)")
+                DataDonorLogger.shared.log(
+                    "Dashboard monthly stats fetch failed (\(DataDonorLogger.sanitizedErrorTag(error)))",
+                    level: .warn
+                )
             }
         }
     }
 
-    nonisolated private static func buildPoints(from serverStats: [ServerStat], localMidnight: Bool) -> [SyncDataPoint] {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.timeZone = localMidnight ? .current : TimeZone(secondsFromGMT: 0)
+    nonisolated private static func normalizeSyncCategory(_ raw: String) -> String {
+        switch raw {
+        case "Heart Rate", "Steps", "Sleep", "Workouts", "Other":
+            return raw
+        default:
+            break
+        }
+        let lower = raw.lowercased()
+        if lower.contains("heart") || lower.contains("hrv") || lower.contains("pulse")
+            || lower.contains("ecg") || lower.contains("vo2") || lower.contains("oxygen")
+            || lower.contains("respiratory") || lower.contains("blood_pressure") {
+            return "Heart Rate"
+        }
+        if lower.contains("step") || lower.contains("distance") || lower.contains("flight")
+            || lower.contains("walk") || lower.contains("run") || lower.contains("gait")
+            || lower.contains("stand") || lower.contains("stride") {
+            return "Steps"
+        }
+        if lower.contains("sleep") || lower.contains("mindful") || lower.contains("temp") {
+            return "Sleep"
+        }
+        if lower.contains("workout") || lower.contains("energy") || lower.contains("exercise")
+            || lower.contains("calorie") || lower.contains("cycling") || lower.contains("swim") {
+            return "Workouts"
+        }
+        return "Other"
+    }
 
-        var newPoints: [SyncDataPoint] = []
-        newPoints.reserveCapacity(serverStats.count)
+    nonisolated private static func buildPoints(from serverStats: [ServerStat], localMidnight: Bool) -> [SyncDataPoint] {
+        var grouped: [Date: [String: Int]] = [:]
         for stat in serverStats {
-            if let date = formatter.date(from: stat.date) {
-                newPoints.append(SyncDataPoint(date: date, type: stat.type, count: stat.count))
+            let parsed = localMidnight
+                ? IsoDayFormatter.dateLocal(from: stat.date)
+                : IsoDayFormatter.dateUTC(from: stat.date)
+            if let date = parsed {
+                let category = normalizeSyncCategory(stat.type)
+                grouped[date, default: [:]][category, default: 0] += stat.count
+            }
+        }
+
+        let categoryOrder = ["Heart Rate", "Steps", "Sleep", "Workouts", "Other"]
+        var newPoints: [SyncDataPoint] = []
+        for date in grouped.keys.sorted() {
+            guard let counts = grouped[date] else { continue }
+            for cat in categoryOrder {
+                if let count = counts[cat], count > 0 {
+                    newPoints.append(SyncDataPoint(date: date, type: cat, count: count))
+                }
             }
         }
         return newPoints

@@ -28,15 +28,6 @@ enum OvernightVitalKind: String, CaseIterable, Identifiable, Equatable, Sendable
         }
     }
 
-    var shortUnit: String {
-        switch self {
-        case .wristTemp: return "°C"
-        case .respiratoryRate: return "br/m"
-        case .bloodOxygen: return "%"
-        case .breathingDisturbances: return "/hr"
-        }
-    }
-
     var icon: String {
         switch self {
         case .wristTemp: return "thermometer.medium"
@@ -55,12 +46,10 @@ enum OvernightVitalKind: String, CaseIterable, Identifiable, Equatable, Sendable
         }
     }
 
-    func formatValue(_ value: Double) -> String {
+    func formatValue(_ value: Double, units: MeasurementUnitPreference = .current) -> String {
         switch self {
         case .wristTemp:
-            let rounded = (value * 10).rounded() / 10
-            if rounded == 0 { return "0.0°C" }
-            return String(format: "%@%.1f°C", rounded > 0 ? "+" : "", rounded)
+            return units.formatTempDelta(deltaC: value)
         case .respiratoryRate:
             return String(format: "%.1f", value)
         case .bloodOxygen:
@@ -70,12 +59,10 @@ enum OvernightVitalKind: String, CaseIterable, Identifiable, Equatable, Sendable
         }
     }
 
-    func formatAxisValue(_ value: Double) -> String {
+    func formatAxisValue(_ value: Double, units: MeasurementUnitPreference = .current) -> String {
         switch self {
         case .wristTemp:
-            let rounded = (value * 10).rounded() / 10
-            if rounded == 0 { return "0°" }
-            return String(format: "%@%.1f°", rounded > 0 ? "+" : "", rounded)
+            return units.formatTempDeltaAxis(deltaC: value)
         case .respiratoryRate:
             return "\(Int(value.rounded()))"
         case .bloodOxygen:
@@ -264,13 +251,9 @@ struct OvernightVitals7dSummary: Equatable, Sendable, Codable {
             clampMax: 35.0
         )
 
-        let normalizedSpO2 = bloodOxygen14d.map { sample in
-            let pct = sample.value <= 1.0 ? sample.value * 100.0 : sample.value
-            return TimedQuantitySample(date: sample.date, value: pct)
-        }
         let spo2Series = buildAbsoluteSeries(
             kind: .bloodOxygen,
-            samples: normalizedSpO2,
+            samples: bloodOxygen14d,
             start14d: start14d,
             firstDay7d: firstDay,
             now: now,
@@ -565,89 +548,51 @@ struct OvernightVitalsCardView: View {
     var healthStore: HKHealthStore? = nil
 
     @AppStorage("cardCollapsed_overnightVitals") private var isCollapsed = false
+    @MeasurementUnitsSetting private var unitPref
+    @ObservedObject private var designSystem = DesignSystemStore.shared
     @State private var selectedKind: OvernightVitalKind?
     @State private var selectedPoint: OvernightVitalPoint?
-    @State private var scale: ChartTimeScale = .week
-    @State private var periodOffset: Int = 0
-    @State private var comparisonMode: PeriodComparisonMode = .off
-    @State private var explorerSummary: ComparisonMetricSummary?
-    @State private var isExplorerLoading = false
+    @State private var explorer = PeriodExplorerState<ComparisonMetricSummary>(scale: .week)
     @State private var selectedExplorerPoint: TimeSeriesBucketPoint?
 
     private var isDefaultWindow: Bool {
-        scale == .week && periodOffset == 0 && comparisonMode == .off
-    }
-
-    private var resolvedWindow: ResolvedPeriodWindow {
-        ResolvedPeriodWindow.resolve(
-            scale: scale,
-            periodOffset: periodOffset,
-            comparison: comparisonMode
-        )
+        explorer.isDefaultWindow(scale: .week)
     }
 
     private var queryTaskKey: String {
-        "\(activeKind.rawValue)|\(scale.rawValue)|\(periodOffset)|\(comparisonMode.rawValue)|\(isAuthorized)"
+        explorer.taskKey(authorized: isAuthorized, extra: activeKind.rawValue)
     }
 
     var body: some View {
         let kind = activeKind
         let activeSeries = summary?.series(for: kind)
-        let window = explorerSummary?.window ?? resolvedWindow
+        let window = explorer.summary?.window ?? explorer.resolvedWindow
 
         CollapsibleCard(isCollapsed: $isCollapsed, accessibilityTitle: "Overnight Vitals") {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Image(systemName: "moon.stars.fill")
-                        .font(.subheadline)
-                        .foregroundColor(AppTheme.Colors.sleepDeep)
-                    Text("Overnight Vitals")
-                        .font(.system(.headline, design: .rounded))
-                        .foregroundColor(.primary)
-                }
-
-                Text(subtitleText(kind: kind, window: window))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(2)
-            }
+            DesignCardHeader(
+                title: "Overnight Vitals",
+                subtitle: subtitleText(kind: kind, window: window)
+            )
         } headerTrailing: {
             if isDefaultWindow, let point = selectedPoint {
-                Text(kind.formatValue(point.value))
-                    .font(.system(.title3, design: .rounded).weight(.bold))
-                    .foregroundColor(point.outlierState.isOutlier ? AppTheme.Colors.coral : kind.tint)
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
-                    .padding(.top, 1)
-                    .animation(AppTheme.Animations.readoutUpdate, value: point.id)
-            } else if !isDefaultWindow, let val = selectedExplorerPoint?.value ?? explorerSummary?.primaryAverage {
-                Text(kind.formatValue(val))
-                    .font(.system(.title3, design: .rounded).weight(.bold))
-                    .foregroundColor(kind.tint)
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
-                    .padding(.top, 1)
-                    .animation(AppTheme.Animations.readoutUpdate, value: val)
+                DesignHeaderBadge(
+                    text: kind.formatValue(point.value, units: unitPref),
+                    tint: point.outlierState.isOutlier ? AppTheme.Colors.coral : kind.tint
+                )
+                .animation(AppTheme.Animations.readoutUpdate, value: point.id)
+            } else if !isDefaultWindow, let val = selectedExplorerPoint?.value ?? explorer.summary?.primaryAverage {
+                DesignHeaderBadge(
+                    text: kind.formatValue(val, units: unitPref),
+                    tint: kind.tint
+                )
+                .animation(AppTheme.Animations.readoutUpdate, value: val)
             } else if let summary, summary.hasAnyData {
-                HStack(spacing: 4) {
-                    Image(systemName: summary.watchStatus.symbolName)
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(summary.badgeText)
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                }
-                .foregroundColor(summary.watchStatus.color)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(
-                    Capsule()
-                        .fill(summary.watchStatus.color.opacity(0.14))
+                DesignHeaderBadge(
+                    text: summary.badgeText,
+                    icon: summary.watchStatus.symbolName,
+                    tint: summary.watchStatus.color,
+                    alwaysPill: true
                 )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(summary.watchStatus.color.opacity(0.32), lineWidth: 0.75)
-                )
-                .padding(.top, 2)
             }
         } content: {
             if !isAuthorized {
@@ -659,9 +604,7 @@ struct OvernightVitalsCardView: View {
                 metricTilesGrid(activeKind: kind)
 
                 PeriodComparisonBar(
-                    scale: $scale,
-                    periodOffset: $periodOffset,
-                    comparisonMode: $comparisonMode,
+                    state: $explorer,
                     window: window,
                     accent: kind.tint,
                     deltaBadgeText: explorerDeltaText(kind: kind, window: window),
@@ -674,11 +617,11 @@ struct OvernightVitalsCardView: View {
                             .frame(height: 185)
 
                         HStack(spacing: 12) {
-                            legendBandChip(color: AppTheme.Colors.emerald, label: "Typical")
+                            VitalsLegendChip(color: AppTheme.Colors.emerald, label: "Typical", style: .band)
                             if activeSeries.hasAnyOutlier {
-                                legendDotChip(color: AppTheme.Colors.coral, label: "Outlier")
+                                VitalsLegendChip(color: AppTheme.Colors.coral, label: "Outlier")
                             }
-                            legendDashedChip(color: AppTheme.Colors.slateTeal, label: "14d avg")
+                            VitalsLegendChip(color: AppTheme.Colors.slateTeal, label: "14d avg", style: .dashed)
                             Spacer(minLength: 4)
                             Text(selectedPoint == nil ? "Hold & drag" : selectedOutlierLabel)
                                 .font(.caption2)
@@ -687,92 +630,56 @@ struct OvernightVitalsCardView: View {
                         }
                         .padding(.top, 2)
                     } else if isLoading {
-                        HStack {
-                            Spacer()
-                            ProgressView()
-                                .padding(.vertical, 48)
-                            Spacer()
-                        }
+                        PeriodCardLoadingPlaceholder()
                     } else if summary?.hasAnyData == true {
-                        Text("No \(kind.fullTitle) samples recorded in the last 7 days.")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 36)
+                        PeriodCardEmptyPlaceholder("No \(kind.fullTitle) samples recorded in the last 7 days.")
                     } else {
-                        Text("No overnight wrist temp, respiratory rate, or SpO₂ recorded in the last 7 days.")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 36)
+                        PeriodCardEmptyPlaceholder("No overnight wrist temp, respiratory rate, or SpO₂ recorded in the last 7 days.")
                     }
-                } else if let explorer = explorerSummary, !explorer.isEmpty {
+                } else if let periodData = explorer.summary, !periodData.isEmpty {
                     MultiScaleComparisonLineChart(
-                        summary: explorer,
+                        summary: periodData,
                         seriesTitle: kind.title,
                         accent: kind.tint,
-                        formatValue: { kind.formatValue($0) },
-                        formatAxisValue: { kind.formatAxisValue($0) },
+                        formatValue: { kind.formatValue($0, units: unitPref) },
+                        formatAxisValue: { kind.formatAxisValue($0, units: unitPref) },
                         selectedPoint: $selectedExplorerPoint
                     )
                     .frame(height: 185)
 
                     HStack(spacing: 12) {
-                        legendDotChip(color: kind.tint, label: window.primaryShortLabel)
+                        VitalsLegendChip(color: kind.tint, label: window.primaryShortLabel)
                         if window.hasComparison, let compShort = window.comparisonShortLabel {
-                            legendDashedChip(color: AppTheme.Colors.slateTeal, label: "vs \(compShort)")
-                        } else if explorer.primaryAverage != nil {
-                            legendDashedChip(color: AppTheme.Colors.slateTeal, label: "Period avg")
+                            VitalsLegendChip(color: AppTheme.Colors.slateTeal, label: "vs \(compShort)", style: .dashed)
+                        } else if periodData.primaryAverage != nil {
+                            VitalsLegendChip(color: AppTheme.Colors.slateTeal, label: "Period avg", style: .dashed)
                         }
                         Spacer(minLength: 4)
-                        Text(explorerFooterLabel(kind: kind, explorer: explorer, window: window))
+                        Text(explorerFooterLabel(kind: kind, explorer: periodData, window: window))
                             .font(.caption2)
                             .foregroundColor(.secondary.opacity(0.85))
                             .monospacedDigit()
                             .lineLimit(1)
                     }
                     .padding(.top, 2)
-                } else if isExplorerLoading || isLoading {
-                    HStack {
-                        Spacer()
-                        ProgressView()
-                            .padding(.vertical, 48)
-                        Spacer()
-                    }
+                } else if explorer.isLoading || isLoading {
+                    PeriodCardLoadingPlaceholder()
                 } else {
-                    Text("No \(kind.fullTitle) samples recorded in \(window.primaryLabel.lowercased()).")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 36)
+                    PeriodCardEmptyPlaceholder("No \(kind.fullTitle) samples recorded in \(window.primaryLabel.lowercased()).")
                 }
             }
         }
-        .onChange(of: queryTaskKey) {
-            selectedPoint = nil
-            selectedExplorerPoint = nil
-        }
-        .task(id: queryTaskKey) {
-            guard isAuthorized, !isDefaultWindow,
-                  let vitalsStore, let healthStore else {
-                explorerSummary = nil
-                isExplorerLoading = false
-                return
+        .periodExplorerTask(
+            id: queryTaskKey,
+            isEnabled: isAuthorized && !isDefaultWindow && vitalsStore != nil && healthStore != nil,
+            state: $explorer,
+            onResetSelection: {
+                selectedPoint = nil
+                selectedExplorerPoint = nil
             }
-            isExplorerLoading = true
-            let win = resolvedWindow
-            let loaded = await vitalsStore.loadOvernightComparison(
-                healthStore: healthStore,
-                kind: activeKind,
-                window: win
-            )
-            guard !Task.isCancelled else { return }
-            withAnimation(AppTheme.Animations.chartUpdate) {
-                explorerSummary = loaded
-                isExplorerLoading = false
-            }
+        ) { win in
+            guard let vitalsStore, let healthStore else { return nil }
+            return await vitalsStore.loadOvernightComparison(healthStore: healthStore, kind: activeKind, window: win)
         }
     }
 
@@ -793,12 +700,11 @@ struct OvernightVitalsCardView: View {
     }
 
     private func explorerDeltaText(kind: OvernightVitalKind, window: ResolvedPeriodWindow) -> String? {
-        guard !isDefaultWindow, let delta = explorerSummary?.delta else { return nil }
+        guard !isDefaultWindow, let delta = explorer.summary?.delta else { return nil }
         let formatted: String
         switch kind {
         case .wristTemp:
-            let r = (delta * 10).rounded() / 10
-            formatted = String(format: "%@%.1f°C", r > 0 ? "+" : "", r)
+            formatted = unitPref.formatTempDelta(deltaC: delta)
         case .respiratoryRate:
             let r = (delta * 10).rounded() / 10
             formatted = String(format: "%@%.1f br/m", r > 0 ? "+" : "", r)
@@ -821,11 +727,11 @@ struct OvernightVitalsCardView: View {
         window: ResolvedPeriodWindow
     ) -> String {
         guard let pt = selectedExplorerPoint else { return "Hold & drag" }
-        let tol: TimeInterval = window.scale == .day ? 90 * 60 : (window.scale == .year ? 20 * 86_400 : 18 * 3600)
+        let tol = MultiScaleComparisonLineChart.matchTolerance(for: window.scale)
         if window.hasComparison,
            let comp = explorer.nearestComparison(to: pt.date, maxDistance: tol) {
             let cDate = MultiScaleComparisonLineChart.formatPointDate(comp.originalDate, scale: window.scale)
-            return "\(cDate): \(kind.formatValue(comp.value))"
+            return "\(cDate): \(kind.formatValue(comp.value, units: unitPref))"
         }
         return MultiScaleComparisonLineChart.formatPointDate(pt.originalDate, scale: window.scale)
     }
@@ -847,10 +753,10 @@ struct OvernightVitalsCardView: View {
             return "\(dStr) · \(kind.fullTitle)"
         }
         if window.hasComparison,
-           let pAvg = explorerSummary?.primaryAverage,
-           let cAvg = explorerSummary?.comparisonAverage,
+           let pAvg = explorer.summary?.primaryAverage,
+           let cAvg = explorer.summary?.comparisonAverage,
            let compShort = window.comparisonShortLabel {
-            return "Avg \(kind.formatValue(pAvg)) vs \(kind.formatValue(cAvg)) (\(compShort))"
+            return "Avg \(kind.formatValue(pAvg, units: unitPref)) vs \(kind.formatValue(cAvg, units: unitPref)) (\(compShort))"
         }
         return "\(window.primaryLabel) · \(kind.fullTitle)"
     }
@@ -875,7 +781,7 @@ struct OvernightVitalsCardView: View {
 
     private func vitalTile(kind: OvernightVitalKind, isSelected: Bool) -> some View {
         let series = summary?.series(for: kind)
-        let valueText = series?.latest.map { kind.formatValue($0.value) } ?? "—"
+        let valueText = series?.latest.map { kind.formatValue($0.value, units: unitPref) } ?? "—"
         let isOutlier = series?.isLatestOutlier ?? false
         let accent = isOutlier ? AppTheme.Colors.coral : kind.tint
         let statusColor: Color = series?.latest == nil
@@ -894,7 +800,7 @@ struct OvernightVitalsCardView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(accent)
                     Text(kind.title)
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11, weight: .semibold, design: AppTheme.Typography.fontDesign))
                         .foregroundColor(.primary.opacity(0.85))
                         .lineLimit(1)
                     Spacer(minLength: 0)
@@ -906,7 +812,7 @@ struct OvernightVitalsCardView: View {
                 }
 
                 Text(valueText)
-                    .font(.system(.headline, design: .rounded).weight(.bold))
+                    .font(AppTheme.Typography.numericFont(.headline, weight: .bold))
                     .foregroundColor(.primary)
                     .monospacedDigit()
                     .contentTransition(.numericText())
@@ -914,7 +820,7 @@ struct OvernightVitalsCardView: View {
                     .minimumScaleFactor(0.85)
 
                 Text(series?.statusCaption ?? "No data")
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .font(.system(size: 10, weight: .medium, design: AppTheme.Typography.fontDesign))
                     .foregroundColor(statusColor)
                     .lineLimit(1)
             }
@@ -934,41 +840,6 @@ struct OvernightVitalsCardView: View {
             )
         }
         .buttonStyle(.plain)
-    }
-
-    private func legendBandChip(color: Color, label: String) -> some View {
-        HStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(color.opacity(0.28))
-                .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(color.opacity(0.55), lineWidth: 0.75))
-                .frame(width: 11, height: 7)
-            Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundColor(.secondary)
-        }
-    }
-
-    private func legendDotChip(color: Color, label: String) -> some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(color)
-                .frame(width: 7, height: 7)
-            Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundColor(.secondary)
-        }
-    }
-
-    private func legendDashedChip(color: Color, label: String) -> some View {
-        HStack(spacing: 5) {
-            HStack(spacing: 2) {
-                Capsule().fill(color).frame(width: 5, height: 2)
-                Capsule().fill(color).frame(width: 5, height: 2)
-            }
-            Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundColor(.secondary)
-        }
     }
 
     private func vitalsChart(
@@ -1052,24 +923,15 @@ struct OvernightVitalsCardView: View {
                     if let date = value.as(Date.self) {
                         let isToday = todayDate.map { Calendar.current.isDate(date, inSameDayAs: $0) } ?? false
                         Text(isToday ? "Today" : date.formatted(.dateTime.weekday(.abbreviated)))
-                            .font(.system(size: 10, weight: isToday ? .semibold : .medium, design: .rounded))
+                            .font(.system(size: 10, weight: isToday ? .semibold : .medium, design: AppTheme.Typography.fontDesign))
                             .foregroundColor(isToday ? .primary : .secondary)
                     }
                 }
             }
         }
         .chartYAxis {
-            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: AppTheme.Layout.gridStroke)
-                    .foregroundStyle(AppTheme.Colors.gridLine)
-                AxisValueLabel {
-                    if let val = value.as(Double.self) {
-                        Text(kind.formatAxisValue(val))
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                    }
-                }
+            MultiScaleComparisonLineChart.trailingYAxis { (val: Double) in
+                kind.formatAxisValue(val, units: unitPref)
             }
         }
         .chartLegend(.hidden)

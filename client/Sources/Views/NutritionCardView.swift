@@ -22,25 +22,11 @@ struct NutritionCardView: View {
             isCollapsed: $isCollapsed,
             accessibilityTitle: "Nutrition & Macros",
             headerLeading: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "fork.knife")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(AppTheme.Colors.ochre)
-                        Text("Nutrition & Macros")
-                            .font(.headline.weight(.semibold))
-                    }
-                    HStack(spacing: 6) {
-                        Text(summary.day)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        if let reco = summary.target?.recoLabel {
-                            Text("· \(reco)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(AppTheme.Colors.teal)
-                        }
-                    }
-                }
+                let sub = [summary.day, summary.target?.recoLabel].compactMap { $0 }.joined(separator: " · ")
+                DesignCardHeader(
+                    title: "Nutrition & Macros",
+                    subtitle: sub
+                )
             },
             headerTrailing: {
                 Button {

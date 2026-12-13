@@ -6,6 +6,7 @@ struct DataDonorApp: App {
 
     @StateObject private var serverDiscoveryManager = ServerDiscoveryManager()
     @StateObject private var extensionStore = ExtensionStore()
+    @ObservedObject private var designSystem = DesignSystemStore.shared
 
     var body: some Scene {
         WindowGroup {
@@ -15,6 +16,7 @@ struct DataDonorApp: App {
                 .environmentObject(appDelegate.healthQueryManager)
                 .environmentObject(appDelegate.syncEngine)
                 .environmentObject(extensionStore)
+                .environmentObject(designSystem)
         }
     }
 }

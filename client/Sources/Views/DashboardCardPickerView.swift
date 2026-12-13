@@ -50,7 +50,7 @@ enum DashboardCardKind: String, CaseIterable, Identifiable, Equatable, Hashable,
         case .sleep: return "Sleep stages, duration & efficiency"
         case .overnightVitals: return "Wrist temp, respiratory rate & SpO₂"
         case .readiness: return "Daily recovery score & contributing factors"
-        case .energy: return "Basal + Active kilocalories (TDEE)"
+        case .energy: return "Basal + Active kcal (TDEE) & daily steps"
         case .cardioFitness: return "VO₂ Max, 1-min HR recovery & walk HR"
         case .gaitBiomechanics: return "Steadiness, symmetry, speed & stride"
         }
@@ -266,6 +266,14 @@ struct DashboardDeckControlBar: View {
     @Binding var preferences: DashboardCardPreferences
     let onOpenPicker: () -> Void
 
+    @ObservedObject private var designSystem = DesignSystemStore.shared
+
+    private var activeDesign: OwnSomaDesign { designSystem.activeDesign }
+    private var isTerminal: Bool { activeDesign == .archivalTerminal }
+    private var controlFontDesign: Font.Design { AppTheme.Typography.fontDesign(for: activeDesign) }
+    private var outerRadius: CGFloat { isTerminal ? 3 : 999 }
+    private var innerRadius: CGFloat { AppTheme.Layout.pillCornerRadius }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -277,14 +285,14 @@ struct DashboardDeckControlBar: View {
                     HStack(spacing: 5) {
                         Image(systemName: "slider.horizontal.3")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("Cards")
-                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        Text(isTerminal ? "CARDS" : "Cards")
+                            .font(.system(size: 11.5, weight: .semibold, design: controlFontDesign))
                     }
-                    .foregroundColor(preferences.mode == .custom ? AppTheme.Colors.teal : .secondary)
+                    .foregroundColor(preferences.mode == .custom ? AppTheme.Colors.tealText : AppTheme.Colors.inkSecondary)
                     .padding(.horizontal, 11)
                     .frame(height: 30)
                     .background(
-                        Capsule()
+                        RoundedRectangle(cornerRadius: outerRadius, style: .continuous)
                             .fill(
                                 preferences.mode == .custom
                                     ? AppTheme.Colors.teal.opacity(0.14)
@@ -292,11 +300,11 @@ struct DashboardDeckControlBar: View {
                             )
                     )
                     .overlay(
-                        Capsule()
+                        RoundedRectangle(cornerRadius: outerRadius, style: .continuous)
                             .strokeBorder(
                                 preferences.mode == .custom
                                     ? AppTheme.Colors.teal.opacity(0.42)
-                                    : AppTheme.Colors.subtleBorder,
+                                    : AppTheme.Colors.cardBorder,
                                 lineWidth: 1
                             )
                     )
@@ -320,7 +328,9 @@ struct DashboardDeckControlBar: View {
 
     private var modeSegmentedPill: some View {
         let isAll = (preferences.mode == .all)
-        let customLabel = "My Cards (\(preferences.selectedCount))"
+        let customLabel = isTerminal
+            ? "MY CARDS (\(preferences.selectedCount))"
+            : "My Cards (\(preferences.selectedCount))"
 
         return HStack(spacing: 3) {
             Button {
@@ -329,13 +339,13 @@ struct DashboardDeckControlBar: View {
                     preferences.mode = .all
                 }
             } label: {
-                Text("All Cards")
-                    .font(.system(size: 11.5, weight: isAll ? .bold : .semibold, design: .rounded))
-                    .foregroundColor(isAll ? .white : .secondary)
+                Text(isTerminal ? "ALL CARDS" : "All Cards")
+                    .font(.system(size: 11.5, weight: isAll ? .bold : .semibold, design: controlFontDesign))
+                    .foregroundColor(isAll ? AppTheme.Colors.boneOnAccent : AppTheme.Colors.inkSecondary)
                     .padding(.horizontal, 11)
                     .frame(height: 26)
                     .background(
-                        Capsule()
+                        RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
                             .fill(isAll ? AppTheme.Colors.teal : Color.clear)
                     )
             }
@@ -352,13 +362,13 @@ struct DashboardDeckControlBar: View {
                 }
             } label: {
                 Text(customLabel)
-                    .font(.system(size: 11.5, weight: !isAll ? .bold : .semibold, design: .rounded))
-                    .foregroundColor(!isAll ? .white : .secondary)
+                    .font(.system(size: 11.5, weight: !isAll ? .bold : .semibold, design: controlFontDesign))
+                    .foregroundColor(!isAll ? AppTheme.Colors.boneOnAccent : AppTheme.Colors.inkSecondary)
                     .monospacedDigit()
                     .padding(.horizontal, 11)
                     .frame(height: 26)
                     .background(
-                        Capsule()
+                        RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
                             .fill(!isAll ? AppTheme.Colors.teal : Color.clear)
                     )
             }
@@ -367,12 +377,12 @@ struct DashboardDeckControlBar: View {
         }
         .padding(3)
         .background(
-            Capsule()
+            RoundedRectangle(cornerRadius: outerRadius, style: .continuous)
                 .fill(AppTheme.Colors.cardSurface)
         )
         .overlay(
-            Capsule()
-                .strokeBorder(AppTheme.Colors.subtleBorder, lineWidth: 1)
+            RoundedRectangle(cornerRadius: outerRadius, style: .continuous)
+                .strokeBorder(AppTheme.Colors.cardBorder, lineWidth: 1)
         )
     }
 
@@ -387,21 +397,21 @@ struct DashboardDeckControlBar: View {
             HStack(spacing: 5) {
                 Image(systemName: kind.icon)
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(active ? kind.tint : .secondary.opacity(0.65))
-                Text(kind.shortTitle)
-                    .font(.system(size: 11, weight: active ? .semibold : .medium, design: .rounded))
-                    .foregroundColor(active ? .primary : .secondary)
+                    .foregroundColor(active ? kind.tint : AppTheme.Colors.inkSecondary.opacity(0.65))
+                Text(isTerminal ? kind.shortTitle.uppercased() : kind.shortTitle)
+                    .font(.system(size: 11, weight: active ? .semibold : .medium, design: controlFontDesign))
+                    .foregroundColor(active ? AppTheme.Colors.inkPrimary : AppTheme.Colors.inkSecondary)
             }
             .padding(.horizontal, 10)
             .frame(height: 28)
             .background(
-                Capsule()
+                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
                     .fill(active ? kind.tint.opacity(0.14) : AppTheme.Colors.cardSurface.opacity(0.75))
             )
             .overlay(
-                Capsule()
+                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
                     .strokeBorder(
-                        active ? kind.tint.opacity(0.45) : AppTheme.Colors.subtleBorder,
+                        active ? kind.tint.opacity(0.45) : AppTheme.Colors.cardBorder,
                         lineWidth: 1
                     )
             )
@@ -416,7 +426,11 @@ struct DashboardDeckControlBar: View {
 struct DashboardCardPickerSheet: View {
     @Binding var preferences: DashboardCardPreferences
     var extensionStore: ExtensionStore? = nil
+    @ObservedObject private var designSystem = DesignSystemStore.shared
     @Environment(\.dismiss) private var dismiss
+
+    private var fontDesign: Font.Design { AppTheme.Typography.fontDesign(for: designSystem.activeDesign) }
+    private var chipRadius: CGFloat { AppTheme.Layout.pillCornerRadius }
 
     var body: some View {
         NavigationStack {
@@ -446,13 +460,13 @@ struct DashboardCardPickerSheet: View {
                                         Image(systemName: preset.icon)
                                             .font(.system(size: 11, weight: .semibold))
                                         Text(preset.title)
-                                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 12, weight: .semibold, design: fontDesign))
                                     }
-                                    .foregroundColor(AppTheme.Colors.teal)
+                                    .foregroundColor(AppTheme.Colors.tealText)
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 7)
                                     .background(
-                                        Capsule()
+                                        RoundedRectangle(cornerRadius: chipRadius, style: .continuous)
                                             .fill(AppTheme.Colors.teal.opacity(0.12))
                                     )
                                 }
@@ -465,12 +479,12 @@ struct DashboardCardPickerSheet: View {
                                 }
                             } label: {
                                 Text("Clear")
-                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                    .foregroundColor(.secondary)
+                                    .font(.system(size: 12, weight: .semibold, design: fontDesign))
+                                    .foregroundColor(AppTheme.Colors.inkSecondary)
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 7)
                                     .background(
-                                        Capsule()
+                                        RoundedRectangle(cornerRadius: chipRadius, style: .continuous)
                                             .fill(AppTheme.Colors.insetSurface)
                                     )
                             }
@@ -479,6 +493,7 @@ struct DashboardCardPickerSheet: View {
                         .padding(.vertical, 2)
                     }
                 }
+                .listRowBackground(AppTheme.Colors.cardSurface)
 
                 Section {
                     ForEach(preferences.orderedCards) { kind in
@@ -491,7 +506,7 @@ struct DashboardCardPickerSheet: View {
                             HStack(spacing: 12) {
                                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                                     .font(.system(size: 20, weight: .semibold))
-                                    .foregroundColor(selected ? AppTheme.Colors.teal : .secondary.opacity(0.45))
+                                    .foregroundColor(selected ? AppTheme.Colors.tealText : AppTheme.Colors.inkSecondary.opacity(0.45))
 
                                 ZStack {
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -504,11 +519,11 @@ struct DashboardCardPickerSheet: View {
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(kind.title)
-                                        .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                                        .foregroundColor(.primary)
+                                        .font(.system(.subheadline, design: fontDesign).weight(.semibold))
+                                        .foregroundColor(AppTheme.Colors.inkPrimary)
                                     Text(kind.subtitle)
                                         .font(.caption)
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(AppTheme.Colors.inkSecondary)
                                         .lineLimit(1)
                                 }
 
@@ -538,11 +553,13 @@ struct DashboardCardPickerSheet: View {
                 } footer: {
                     Text("Tap a card to include or exclude it from My Cards. Drag the handles on the right to reorder cards in both views.")
                 }
+                .listRowBackground(AppTheme.Colors.cardSurface)
 
                 if let store = extensionStore {
-                    ExtensionPickerSection(store: store)
+                    ExtensionPickerSection(store: store, fontDesign: fontDesign)
                 }
             }
+            .themedFormSheet(ignoresSafeArea: true)
             .environment(\.editMode, .constant(.active))
             .navigationTitle("Dashboard Cards")
             .navigationBarTitleDisplayMode(.inline)
@@ -562,6 +579,7 @@ struct DashboardCardPickerSheet: View {
 /// immediately inside the card picker sheet.
 private struct ExtensionPickerSection: View {
     @ObservedObject var store: ExtensionStore
+    var fontDesign: Font.Design = .default
 
     var body: some View {
         if !store.extensions.isEmpty {
@@ -576,15 +594,15 @@ private struct ExtensionPickerSection: View {
                         HStack(spacing: 12) {
                             Image(systemName: visible ? "checkmark.circle.fill" : "circle")
                                 .font(.system(size: 20, weight: .semibold))
-                                .foregroundColor(visible ? AppTheme.Colors.teal : .secondary.opacity(0.45))
+                                .foregroundColor(visible ? AppTheme.Colors.tealText : AppTheme.Colors.inkSecondary.opacity(0.45))
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(ext.displayName)
-                                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                                    .foregroundColor(.primary)
+                                    .font(.system(.subheadline, design: fontDesign).weight(.semibold))
+                                    .foregroundColor(AppTheme.Colors.inkPrimary)
                                 Text(ext.uiCards.first?.subtitle ?? "Server datasource (\(ext.mode))")
                                     .font(.caption)
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(AppTheme.Colors.inkSecondary)
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 4)
@@ -598,6 +616,7 @@ private struct ExtensionPickerSection: View {
             } footer: {
                 Text("Discovered automatically from your connected server's /api/v1/extensions catalog.")
             }
+            .listRowBackground(AppTheme.Colors.cardSurface)
         }
     }
 }

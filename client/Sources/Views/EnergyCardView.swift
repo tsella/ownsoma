@@ -8,6 +8,14 @@ struct EnergyDayBucket: Identifiable, Equatable, Sendable, Codable {
     let date: Date
     let basalKcal: Double
     let activeKcal: Double
+    let stepCount: Double?
+
+    init(date: Date, basalKcal: Double, activeKcal: Double, stepCount: Double? = nil) {
+        self.date = date
+        self.basalKcal = basalKcal
+        self.activeKcal = activeKcal
+        self.stepCount = stepCount
+    }
 
     var tdeeKcal: Double {
         basalKcal + activeKcal
@@ -35,6 +43,8 @@ struct Energy7dSummary: Equatable, Sendable, Codable {
     let averageBasal: Double?
     let averageActive: Double?
     let averagedDayCount: Int
+    let averageSteps: Double?
+    let averagedStepsDayCount: Int?
     let hasAnyData: Bool
     /// Precomputed once off-MainActor so SwiftUI chart rendering does zero per-frame math.
     let xAxisDomain: ClosedRange<Date>
@@ -50,9 +60,14 @@ struct Energy7dSummary: Equatable, Sendable, Codable {
         Int(value.rounded()).formatted(.number)
     }
 
+    static func formatSteps(_ value: Double) -> String {
+        Int(value.rounded()).formatted(.number)
+    }
+
     static func build(
         dailyBasal: [Date: Double],
         dailyActive: [Date: Double],
+        dailySteps: [Date: Double] = [:],
         now: Date,
         calendar: Calendar = .current
     ) -> Energy7dSummary {
@@ -70,6 +85,12 @@ struct Energy7dSummary: Equatable, Sendable, Codable {
             normalizedActive[day, default: 0] += value
         }
 
+        var normalizedSteps: [Date: Double] = [:]
+        for (date, value) in dailySteps where value.isFinite && value > 0 {
+            let day = calendar.startOfDay(for: date)
+            normalizedSteps[day, default: 0] += value
+        }
+
         var days: [EnergyDayBucket] = []
         days.reserveCapacity(7)
         for offset in -6...0 {
@@ -77,11 +98,17 @@ struct Energy7dSummary: Equatable, Sendable, Codable {
                 ?? todayStart.addingTimeInterval(Double(offset) * 86_400)
             let basal = max(0, normalizedBasal[dayDate] ?? 0)
             let active = max(0, normalizedActive[dayDate] ?? 0)
-            days.append(EnergyDayBucket(date: dayDate, basalKcal: basal, activeKcal: active))
+            let steps = normalizedSteps[dayDate] ?? 0
+            days.append(EnergyDayBucket(
+                date: dayDate,
+                basalKcal: basal,
+                activeKcal: active,
+                stepCount: steps > 0 ? steps : nil
+            ))
         }
 
         let todayBucket = days.last
-        let hasAnyData = days.contains { $0.tdeeKcal > 0 }
+        let hasAnyData = days.contains { $0.tdeeKcal > 0 || ($0.stepCount ?? 0) > 0 }
 
         // Average prior completed days (excluding partial today) when available so morning
         // readings don't pull down the user's true full-day TDEE average.
@@ -109,6 +136,23 @@ struct Energy7dSummary: Equatable, Sendable, Codable {
             avgActive = nil
         }
 
+        let priorCompletedSteps = days.dropLast().compactMap { bucket -> Double? in
+            guard let s = bucket.stepCount, s > 0 else { return nil }
+            return s
+        }
+        let avgSteps: Double?
+        let avgStepsCount: Int?
+        if !priorCompletedSteps.isEmpty {
+            avgSteps = priorCompletedSteps.reduce(0, +) / Double(priorCompletedSteps.count)
+            avgStepsCount = priorCompletedSteps.count
+        } else if let todaySteps = todayBucket?.stepCount, todaySteps > 0 {
+            avgSteps = todaySteps
+            avgStepsCount = 1
+        } else {
+            avgSteps = nil
+            avgStepsCount = nil
+        }
+
         let maxDaily = max(days.map(\.tdeeKcal).max() ?? 0, avgTDEE ?? 0)
         let yMax = max(1000, ceil((maxDaily * 1.14) / 500) * 500)
         let firstDay = days.first?.date ?? todayStart
@@ -122,6 +166,8 @@ struct Energy7dSummary: Equatable, Sendable, Codable {
             averageBasal: avgBasal,
             averageActive: avgActive,
             averagedDayCount: averageSample.count,
+            averageSteps: avgSteps,
+            averagedStepsDayCount: avgStepsCount,
             hasAnyData: hasAnyData,
             xAxisDomain: firstDay...dayAfterToday,
             yAxisDomain: 0...yMax
@@ -137,97 +183,78 @@ struct EnergyCardView: View {
     var healthStore: HKHealthStore? = nil
 
     @AppStorage("cardCollapsed_energy") private var isCollapsed = false
+    @ObservedObject private var designSystem = DesignSystemStore.shared
     @State private var selectedDay: EnergyDayBucket?
-    @State private var scale: ChartTimeScale = .week
-    @State private var periodOffset: Int = 0
-    @State private var comparisonMode: PeriodComparisonMode = .off
-    @State private var explorerSummary: EnergyPeriodComparisonSummary?
-    @State private var isExplorerLoading = false
+    @State private var explorer = PeriodExplorerState<EnergyPeriodComparisonSummary>(scale: .week)
     @State private var selectedPeriodBucket: EnergyPeriodBucket?
 
     private var isDefaultWindow: Bool {
-        scale == .week && periodOffset == 0 && comparisonMode == .off
-    }
-
-    private var resolvedWindow: ResolvedPeriodWindow {
-        ResolvedPeriodWindow.resolve(
-            scale: scale,
-            periodOffset: periodOffset,
-            comparison: comparisonMode
-        )
+        explorer.isDefaultWindow(scale: .week)
     }
 
     private var queryTaskKey: String {
-        "\(scale.rawValue)|\(periodOffset)|\(comparisonMode.rawValue)|\(isAuthorized)"
+        explorer.taskKey(authorized: isAuthorized)
     }
 
     var body: some View {
-        let window = explorerSummary?.window ?? resolvedWindow
+        let window = explorer.summary?.window ?? explorer.resolvedWindow
 
         CollapsibleCard(isCollapsed: $isCollapsed, accessibilityTitle: "Energy") {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Image(systemName: "flame.fill")
-                        .font(.subheadline)
-                        .foregroundColor(AppTheme.Colors.ochre)
-                    Text("Energy")
-                        .font(.system(.headline, design: .rounded))
-                        .foregroundColor(.primary)
-                }
-
-                Text(subtitleText(window: window))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-            }
+            DesignCardHeader(
+                title: "Energy",
+                subtitle: subtitleText(window: window)
+            )
         } headerTrailing: {
             if let kcal = headerReadoutKcal, kcal > 0 {
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text(Energy7dSummary.formatKcal(kcal))
-                        .font(.system(.title3, design: .rounded).weight(.bold))
-                        .foregroundColor(AppTheme.Colors.ochre)
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
-                    Text(scale == .year && selectedPeriodBucket == nil ? "kcal/d" : "kcal")
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.top, 1)
+                DesignHeaderBadge(
+                    text: Energy7dSummary.formatKcal(kcal),
+                    unit: explorer.scale == .year && selectedPeriodBucket == nil ? "kcal/d" : "kcal",
+                    tint: AppTheme.Colors.ochre
+                )
                 .animation(AppTheme.Animations.readoutUpdate, value: Int(kcal.rounded()))
             }
         } content: {
             if !isAuthorized {
-                Text("Grant Health access to view your daily TDEE, basal, and active energy.")
+                Text("Grant Health access to view your daily TDEE, basal, active energy, and steps.")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .padding(.vertical, 8)
             } else {
-                HStack(spacing: 12) {
-                    MetricIndicatorTile(
-                        title: "Basal",
-                        icon: "bolt.heart.fill",
-                        tint: AppTheme.Colors.slateTeal,
-                        value: basalValueText,
-                        unit: basalValueText == "—" ? "" : "kcal",
-                        caption: basalCaptionText
-                    )
+                VStack(spacing: 10) {
+                    HStack(spacing: 12) {
+                        MetricIndicatorTile(
+                            title: "Basal",
+                            icon: "bolt.heart.fill",
+                            tint: AppTheme.Colors.slateTeal,
+                            value: basalValueText,
+                            unit: basalValueText == "—" ? "" : "kcal",
+                            caption: basalCaptionText
+                        )
+
+                        MetricIndicatorTile(
+                            title: "Active",
+                            icon: "flame.fill",
+                            tint: AppTheme.Colors.ochre,
+                            value: activeValueText,
+                            unit: activeValueText == "—" ? "" : "kcal",
+                            caption: activeCaptionText
+                        )
+                    }
 
                     MetricIndicatorTile(
-                        title: "Active",
-                        icon: "flame.fill",
-                        tint: AppTheme.Colors.ochre,
-                        value: activeValueText,
-                        unit: activeValueText == "—" ? "" : "kcal",
-                        caption: activeCaptionText
+                        title: "Steps",
+                        icon: "figure.walk",
+                        tint: AppTheme.Colors.teal,
+                        value: stepsValueText,
+                        unit: stepsUnitText,
+                        caption: stepsCaptionText
                     )
                 }
                 .animation(AppTheme.Animations.readoutUpdate, value: basalValueText)
+                .animation(AppTheme.Animations.readoutUpdate, value: stepsValueText)
 
                 PeriodComparisonBar(
-                    scale: $scale,
-                    periodOffset: $periodOffset,
-                    comparisonMode: $comparisonMode,
+                    state: $explorer,
                     window: window,
                     accent: AppTheme.Colors.ochre,
                     deltaBadgeText: deltaBadgeText(window: window),
@@ -240,10 +267,10 @@ struct EnergyCardView: View {
                             .frame(height: 185)
 
                         HStack(spacing: 12) {
-                            legendChip(color: AppTheme.Colors.slateTeal, label: "Basal", isDashed: false)
-                            legendChip(color: AppTheme.Colors.ochre, label: "Active", isDashed: false)
+                            VitalsLegendChip(color: AppTheme.Colors.slateTeal, label: "Basal")
+                            VitalsLegendChip(color: AppTheme.Colors.ochre, label: "Active")
                             if summary.averageTDEE != nil {
-                                legendChip(color: AppTheme.Colors.coral, label: "Avg", isDashed: true)
+                                VitalsLegendChip(color: AppTheme.Colors.coral, label: "Avg", style: .dashed)
                             }
                             Spacer(minLength: 4)
                             Text(selectedDay == nil ? "Hold & drag" : "TDEE")
@@ -253,78 +280,48 @@ struct EnergyCardView: View {
                         }
                         .padding(.top, 2)
                     } else if isLoading {
-                        HStack {
-                            Spacer()
-                            ProgressView()
-                                .padding(.vertical, 48)
-                            Spacer()
-                        }
+                        PeriodCardLoadingPlaceholder()
                     } else {
-                        Text("No basal or active energy recorded in the last 7 days.")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 36)
+                        PeriodCardEmptyPlaceholder("No basal or active energy recorded in the last 7 days.")
                     }
-                } else if let explorer = explorerSummary, explorer.hasAnyData {
-                    explorerEnergyChart(explorer)
+                } else if let periodData = explorer.summary, periodData.hasAnyData {
+                    explorerEnergyChart(periodData)
                         .frame(height: 185)
 
                     HStack(spacing: 12) {
-                        legendChip(color: AppTheme.Colors.slateTeal, label: "Basal", isDashed: false)
-                        legendChip(color: AppTheme.Colors.ochre, label: "Active", isDashed: false)
+                        VitalsLegendChip(color: AppTheme.Colors.slateTeal, label: "Basal")
+                        VitalsLegendChip(color: AppTheme.Colors.ochre, label: "Active")
                         if window.hasComparison, let compShort = window.comparisonShortLabel {
-                            legendChip(color: AppTheme.Colors.coral, label: "vs \(compShort)", isDashed: true)
-                        } else if explorer.averageTDEE != nil {
-                            legendChip(color: AppTheme.Colors.coral, label: "Avg", isDashed: true)
+                            VitalsLegendChip(color: AppTheme.Colors.coral, label: "vs \(compShort)", style: .dashed)
+                        } else if periodData.averageTDEE != nil {
+                            VitalsLegendChip(color: AppTheme.Colors.coral, label: "Avg", style: .dashed)
                         }
                         Spacer(minLength: 4)
-                        Text(explorerFooterLabel(explorer: explorer, window: window))
+                        Text(explorerFooterLabel(explorer: periodData, window: window))
                             .font(.caption2)
                             .foregroundColor(.secondary.opacity(0.85))
                             .monospacedDigit()
                             .lineLimit(1)
                     }
                     .padding(.top, 2)
-                } else if isExplorerLoading || isLoading {
-                    HStack {
-                        Spacer()
-                        ProgressView()
-                            .padding(.vertical, 48)
-                        Spacer()
-                    }
+                } else if explorer.isLoading || isLoading {
+                    PeriodCardLoadingPlaceholder()
                 } else {
-                    Text("No basal or active energy recorded in \(window.primaryLabel.lowercased()).")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 36)
+                    PeriodCardEmptyPlaceholder("No basal or active energy recorded in \(window.primaryLabel.lowercased()).")
                 }
             }
         }
-        .onChange(of: queryTaskKey) {
-            selectedDay = nil
-            selectedPeriodBucket = nil
-        }
-        .task(id: queryTaskKey) {
-            guard isAuthorized, !isDefaultWindow,
-                  let vitalsStore, let healthStore else {
-                explorerSummary = nil
-                isExplorerLoading = false
-                return
+        .periodExplorerTask(
+            id: queryTaskKey,
+            isEnabled: isAuthorized && !isDefaultWindow && vitalsStore != nil && healthStore != nil,
+            state: $explorer,
+            onResetSelection: {
+                selectedDay = nil
+                selectedPeriodBucket = nil
             }
-            isExplorerLoading = true
-            let win = resolvedWindow
-            let loaded = await vitalsStore.loadEnergyComparison(
-                healthStore: healthStore,
-                window: win
-            )
-            guard !Task.isCancelled else { return }
-            withAnimation(AppTheme.Animations.chartUpdate) {
-                explorerSummary = loaded
-                isExplorerLoading = false
-            }
+        ) { win in
+            guard let vitalsStore, let healthStore else { return nil }
+            return await vitalsStore.loadEnergyComparison(healthStore: healthStore, window: win)
         }
     }
 
@@ -339,7 +336,7 @@ struct EnergyCardView: View {
         if let bucket = selectedPeriodBucket {
             return bucket.tdeeKcal
         }
-        return explorerSummary?.headlineTDEE
+        return explorer.summary?.headlineTDEE
     }
 
     private var basalValueText: String {
@@ -350,7 +347,7 @@ struct EnergyCardView: View {
         if let bucket = selectedPeriodBucket, bucket.tdeeKcal > 0 {
             return Energy7dSummary.formatKcal(bucket.basalKcal)
         }
-        if let b = explorerSummary?.headlineBasal, b > 0 {
+        if let b = explorer.summary?.headlineBasal, b > 0 {
             return Energy7dSummary.formatKcal(b)
         }
         return "—"
@@ -364,7 +361,7 @@ struct EnergyCardView: View {
         if let bucket = selectedPeriodBucket, bucket.tdeeKcal > 0 {
             return Energy7dSummary.formatKcal(bucket.activeKcal)
         }
-        if let a = explorerSummary?.headlineActive, a > 0 {
+        if let a = explorer.summary?.headlineActive, a > 0 {
             return Energy7dSummary.formatKcal(a)
         }
         return "—"
@@ -380,7 +377,7 @@ struct EnergyCardView: View {
         if let share = selectedPeriodBucket?.basalShare {
             return "\(Int((share * 100).rounded()))%"
         }
-        if let b = explorerSummary?.headlineBasal, let t = explorerSummary?.headlineTDEE, t > 0 {
+        if let b = explorer.summary?.headlineBasal, let t = explorer.summary?.headlineTDEE, t > 0 {
             return "\(Int(((b / t) * 100).rounded()))%"
         }
         return "Resting"
@@ -396,14 +393,72 @@ struct EnergyCardView: View {
         if let share = selectedPeriodBucket?.activeShare {
             return "\(Int((share * 100).rounded()))%"
         }
-        if let a = explorerSummary?.headlineActive, let t = explorerSummary?.headlineTDEE, t > 0 {
+        if let a = explorer.summary?.headlineActive, let t = explorer.summary?.headlineTDEE, t > 0 {
             return "\(Int(((a / t) * 100).rounded()))%"
         }
         return "Burn"
     }
 
+    private var stepsValueText: String {
+        if isDefaultWindow {
+            guard let steps = displayDay?.stepCount, steps > 0 else { return "—" }
+            return Energy7dSummary.formatSteps(steps)
+        }
+        if let bucket = selectedPeriodBucket {
+            guard let steps = bucket.stepCount, steps > 0 else { return "—" }
+            return Energy7dSummary.formatSteps(steps)
+        }
+        if let steps = explorer.summary?.headlineSteps, steps > 0 {
+            return Energy7dSummary.formatSteps(steps)
+        }
+        return "—"
+    }
+
+    private var stepsUnitText: String {
+        guard stepsValueText != "—" else { return "" }
+        if !isDefaultWindow {
+            if explorer.scale == .year {
+                return "steps/d"
+            }
+            if explorer.scale != .day && selectedPeriodBucket == nil {
+                return "steps/d"
+            }
+        }
+        return "steps"
+    }
+
+    private var stepsCaptionText: String {
+        if isDefaultWindow {
+            let avgLabel: String? = {
+                guard let avg = summary?.averageSteps,
+                      let count = summary?.averagedStepsDayCount,
+                      count > 0 else {
+                    return nil
+                }
+                return "\(count)d avg \(Energy7dSummary.formatSteps(avg))"
+            }()
+
+            if selectedDay != nil {
+                return avgLabel ?? "Daily"
+            }
+            if let avgLabel {
+                return "Today · \(avgLabel)"
+            }
+            return "Today"
+        }
+
+        if selectedPeriodBucket != nil {
+            switch explorer.scale {
+            case .day: return "Hour"
+            case .week, .month: return "Day"
+            case .year: return "Daily avg"
+            }
+        }
+        return explorer.scale == .day ? "Total" : "Daily avg"
+    }
+
     private func deltaBadgeText(window: ResolvedPeriodWindow) -> String? {
-        guard !isDefaultWindow, let delta = explorerSummary?.deltaTDEE else { return nil }
+        guard !isDefaultWindow, let delta = explorer.summary?.deltaTDEE else { return nil }
         let rounded = Int(delta.rounded())
         let sign = rounded > 0 ? "+" : ""
         let formatted = "\(sign)\(rounded.formatted(.number)) kcal"
@@ -414,7 +469,7 @@ struct EnergyCardView: View {
     }
 
     private var deltaBadgeColor: Color {
-        guard let delta = explorerSummary?.deltaTDEE else { return .secondary }
+        guard let delta = explorer.summary?.deltaTDEE else { return .secondary }
         if abs(delta) < 25 { return .secondary }
         return delta > 0 ? AppTheme.Colors.ochre : AppTheme.Colors.slateTeal
     }
@@ -436,17 +491,17 @@ struct EnergyCardView: View {
 
         if let bucket = selectedPeriodBucket {
             let label = MultiScaleComparisonLineChart.formatPointDate(bucket.date, scale: window.scale)
-            return "\(label) · \(scale == .year ? "Daily avg TDEE" : "TDEE")"
+            return "\(label) · \(explorer.scale == .year ? "Daily avg TDEE" : "TDEE")"
         }
         if window.hasComparison,
-           let p = explorerSummary?.headlineTDEE,
-           let c = explorerSummary?.comparisonHeadlineTDEE,
+           let p = explorer.summary?.headlineTDEE,
+           let c = explorer.summary?.comparisonHeadlineTDEE,
            let compShort = window.comparisonShortLabel {
-            let prefix = scale == .day ? "Total" : "Avg"
+            let prefix = explorer.scale == .day ? "Total" : "Avg"
             return "\(prefix) \(Energy7dSummary.formatKcal(p)) vs \(Energy7dSummary.formatKcal(c)) (\(compShort))"
         }
-        if let head = explorerSummary?.headlineTDEE {
-            if scale == .day {
+        if let head = explorer.summary?.headlineTDEE {
+            if explorer.scale == .day {
                 return "\(window.primaryLabel) · Total \(Energy7dSummary.formatKcal(head)) kcal"
             }
             return "\(window.primaryLabel) · Avg \(Energy7dSummary.formatKcal(head)) kcal/day"
@@ -459,41 +514,17 @@ struct EnergyCardView: View {
         window: ResolvedPeriodWindow
     ) -> String {
         guard let bucket = selectedPeriodBucket else { return "Hold & drag" }
-        let tol: TimeInterval = window.scale == .day ? 90 * 60 : (window.scale == .year ? 20 * 86_400 : 18 * 3600)
+        let tol = MultiScaleComparisonLineChart.matchTolerance(for: window.scale)
         if window.hasComparison,
            let comp = explorer.nearestComparison(to: bucket.plotDate, maxDistance: tol) {
             let cDate = MultiScaleComparisonLineChart.formatPointDate(comp.originalDate, scale: window.scale)
             return "\(cDate): \(Energy7dSummary.formatKcal(comp.value)) kcal"
         }
-        return scale == .year ? "Avg/day" : "TDEE"
-    }
-
-    private func legendChip(color: Color, label: String, isDashed: Bool) -> some View {
-        HStack(spacing: 6) {
-            if isDashed {
-                HStack(spacing: 2) {
-                    Capsule().fill(color).frame(width: 5, height: 2)
-                    Capsule().fill(color).frame(width: 5, height: 2)
-                }
-            } else {
-                Circle()
-                    .fill(color)
-                    .frame(width: 7, height: 7)
-            }
-            Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundColor(.secondary)
-        }
+        return self.explorer.scale == .year ? "Avg/day" : "TDEE"
     }
 
     private func explorerEnergyChart(_ data: EnergyPeriodComparisonSummary) -> some View {
-        let unitComponent: Calendar.Component = {
-            switch data.window.scale {
-            case .day: return .hour
-            case .week, .month: return .day
-            case .year: return .month
-            }
-        }()
+        let unitComponent = data.window.scale.bucketCalendarStep
         let barWidthRatio: Double = data.window.scale == .month ? 0.72 : 0.62
 
         return Chart {
@@ -523,26 +554,11 @@ struct EnergyCardView: View {
                 }
             }
 
-            // Comparison period TDEE dashed overlay
-            if data.comparisonPoints.count >= 2 {
-                ForEach(data.comparisonPoints) { compPt in
-                    LineMark(
-                        x: .value("Time", compPt.date),
-                        y: .value("Comparison TDEE", compPt.value),
-                        series: .value("Overlay", "Comparison")
-                    )
-                    .foregroundStyle(AppTheme.Colors.coral.opacity(0.82))
-                    .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round, dash: [5, 4]))
-                    .interpolationMethod(.catmullRom)
-                }
-            } else if data.comparisonPoints.count == 1, let only = data.comparisonPoints.first {
-                PointMark(
-                    x: .value("Time", only.date),
-                    y: .value("Comparison TDEE", only.value)
-                )
-                .foregroundStyle(AppTheme.Colors.coral)
-                .symbolSize(36)
-            }
+            MultiScaleComparisonLineChart.comparisonOverlayMarks(
+                points: data.comparisonPoints,
+                tint: AppTheme.Colors.coral,
+                opacity: 0.82
+            )
 
             if !data.window.hasComparison, let avg = data.averageTDEE, avg > 0 {
                 RuleMark(y: .value("Avg TDEE", avg))
@@ -562,18 +578,7 @@ struct EnergyCardView: View {
             MultiScaleComparisonLineChart.multiScaleXAxis(scale: data.window.scale)
         }
         .chartYAxis {
-            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: AppTheme.Layout.gridStroke)
-                    .foregroundStyle(AppTheme.Colors.gridLine)
-                AxisValueLabel {
-                    if let kcal = value.as(Double.self) {
-                        Text(Energy7dSummary.formatKcal(kcal))
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                    }
-                }
-            }
+            MultiScaleComparisonLineChart.trailingYAxis(format: Energy7dSummary.formatKcal)
         }
         .chartLegend(.hidden)
         .chartOverlay { proxy in
@@ -633,16 +638,16 @@ struct EnergyCardView: View {
                     .lineStyle(StrokeStyle(lineWidth: 1.25, dash: [4, 4]))
                     .annotation(position: .top, alignment: .leading, spacing: 3) {
                         Text("Avg \(Energy7dSummary.formatKcal(avg))")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .font(.system(size: 10, weight: .semibold, design: AppTheme.Typography.fontDesign))
                             .foregroundColor(AppTheme.Colors.coral)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(
-                                Capsule()
+                                RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                                     .fill(AppTheme.Colors.cardSurface.opacity(0.92))
                             )
                             .overlay(
-                                Capsule()
+                                RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                                     .strokeBorder(AppTheme.Colors.coral.opacity(0.28), lineWidth: 0.75)
                             )
                     }
@@ -662,25 +667,14 @@ struct EnergyCardView: View {
                     if let date = value.as(Date.self) {
                         let isToday = todayDate.map { Calendar.current.isDate(date, inSameDayAs: $0) } ?? false
                         Text(isToday ? "Today" : date.formatted(.dateTime.weekday(.abbreviated)))
-                            .font(.system(size: 10, weight: isToday ? .semibold : .medium, design: .rounded))
+                            .font(.system(size: 10, weight: isToday ? .semibold : .medium, design: AppTheme.Typography.fontDesign))
                             .foregroundColor(isToday ? .primary : .secondary)
                     }
                 }
             }
         }
         .chartYAxis {
-            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: AppTheme.Layout.gridStroke)
-                    .foregroundStyle(AppTheme.Colors.gridLine)
-                AxisValueLabel {
-                    if let kcal = value.as(Double.self) {
-                        Text(Energy7dSummary.formatKcal(kcal))
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                    }
-                }
-            }
+            MultiScaleComparisonLineChart.trailingYAxis(format: Energy7dSummary.formatKcal)
         }
         .chartLegend(.hidden)
         .chartOverlay { proxy in

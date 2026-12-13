@@ -117,9 +117,8 @@ struct DetectedBodyProfile: Equatable, Sendable, Codable {
         let validHeight: Double? = heightCm.flatMap { ($0.isFinite && $0 >= 110 && $0 <= 240) ? $0 : nil }
         let validWeight: Double? = weightKg.flatMap { ($0.isFinite && $0 >= 25 && $0 <= 300) ? $0 : nil }
         let normalizedBodyFat: Double? = bodyFatRaw.flatMap { raw in
-            guard raw.isFinite, raw > 0 else { return nil }
-            let pct = raw <= 1.0 ? raw * 100.0 : raw
-            return (pct >= 2 && pct <= 70) ? pct : nil
+            guard raw.isFinite, raw >= 2, raw <= 70 else { return nil }
+            return raw
         }
 
         let resolvedBMI: Double? = {
@@ -252,22 +251,34 @@ struct ResolvedGaitBodyProfile: Equatable, Sendable {
     }
 
     var badgeSummaryText: String {
-        let cm = Int(heightCm.rounded())
+        badgeSummaryText(units: .current)
+    }
+
+    func badgeSummaryText(units: MeasurementUnitPreference) -> String {
+        let h = units.formatHeight(cm: heightCm)
         if let weightKg {
-            return "\(form.title) · \(cm) cm · \(Self.formatCompactWeight(weightKg)) · \(build.title)"
+            return "\(form.title) · \(h) · \(Self.formatCompactWeight(weightKg, units: units)) · \(build.title)"
         }
-        return "\(form.title) · \(cm) cm · \(build.title)"
+        return "\(form.title) · \(h) · \(build.title)"
     }
 
     var compactStageLabel: String {
-        let cm = Int(heightCm.rounded())
-        if let weightKg {
-            return "\(form.shortGlyph) \(cm)cm · \(Self.formatCompactWeight(weightKg)) · \(build.title)"
-        }
-        return "\(form.shortGlyph) \(cm)cm · \(build.title)"
+        compactStageLabel(units: .current)
     }
 
-    static func formatCompactWeight(_ kg: Double) -> String {
+    func compactStageLabel(units: MeasurementUnitPreference) -> String {
+        let h = units.resolvedIsImperial ? units.formatHeight(cm: heightCm) : "\(Int(heightCm.rounded()))cm"
+        if let weightKg {
+            return "\(form.shortGlyph) \(h) · \(Self.formatCompactWeight(weightKg, units: units)) · \(build.title)"
+        }
+        return "\(form.shortGlyph) \(h) · \(build.title)"
+    }
+
+    static func formatCompactWeight(_ kg: Double, units: MeasurementUnitPreference = .metric) -> String {
+        if units.resolvedIsImperial {
+            let lbs = Int(units.massDisplayValue(kg: kg).rounded())
+            return "\(lbs) lb"
+        }
         let roundedHalf = (kg * 2.0).rounded() / 2.0
         if abs(roundedHalf - roundedHalf.rounded()) < 0.05 {
             return "\(Int(roundedHalf.rounded())) kg"
@@ -275,17 +286,22 @@ struct ResolvedGaitBodyProfile: Equatable, Sendable {
         return String(format: "%.1f kg", roundedHalf)
     }
 
-    static func formatHeightWithImperial(_ cm: Double) -> String {
+    static func formatHeightWithImperial(_ cm: Double, units: MeasurementUnitPreference = .current) -> String {
         let roundedCm = Int(cm.rounded())
-        let totalInches = Int((cm / 2.54).rounded())
-        let feet = totalInches / 12
-        let inches = totalInches % 12
-        return "\(roundedCm) cm (\(feet)'\(inches)\")"
+        let imperial = MeasurementUnitPreference.imperial.formatHeight(cm: cm)
+        if units.resolvedIsImperial {
+            return "\(imperial) (\(roundedCm) cm)"
+        }
+        return "\(roundedCm) cm (\(imperial))"
     }
 
-    static func formatWeightWithImperial(_ kg: Double) -> String {
-        let lbs = Int((kg * 2.20462262).rounded())
-        return "\(formatCompactWeight(kg)) (\(lbs) lb)"
+    static func formatWeightWithImperial(_ kg: Double, units: MeasurementUnitPreference = .current) -> String {
+        let lbs = Int((kg * poundsPerKilogram).rounded())
+        let metric = formatCompactWeight(kg, units: .metric)
+        if units.resolvedIsImperial {
+            return "\(lbs) lb (\(metric))"
+        }
+        return "\(metric) (\(lbs) lb)"
     }
 
     static func resolve(
@@ -414,41 +430,40 @@ enum GaitMetricKind: String, CaseIterable, Identifiable, Equatable, Sendable, Co
         }
     }
 
-    func formatValue(_ value: Double) -> String {
+    func formatValue(_ value: Double, units: MeasurementUnitPreference = .current) -> String {
         switch self {
         case .steadiness: return "\(Int(value.rounded()))%"
         case .asymmetry: return String(format: "%.1f%%", value)
-        case .speed: return String(format: "%.2f m/s", value)
-        case .stepLength: return "\(Int(value.rounded())) cm"
+        case .speed: return units.formatSpeed(metersPerSecond: value)
+        case .stepLength: return units.formatStepLength(cm: value)
         case .doubleSupport: return String(format: "%.0f%%", value)
         }
     }
 
-    func formatAxisValue(_ value: Double) -> String {
+    func formatAxisValue(_ value: Double, units: MeasurementUnitPreference = .current) -> String {
         switch self {
-        case .steadiness, .stepLength, .doubleSupport:
+        case .steadiness, .doubleSupport:
             return "\(Int(value.rounded()))"
+        case .stepLength:
+            let display = units.stepLengthDisplayValue(cm: value)
+            return units.resolvedIsImperial ? String(format: "%.0f", display) : "\(Int(display.rounded()))"
         case .asymmetry:
             return String(format: "%.1f", value)
         case .speed:
-            return String(format: "%.1f", value)
+            return String(format: "%.1f", units.speedDisplayValue(metersPerSecond: value))
         }
     }
 
-    func formatDelta(_ delta: Double) -> String {
+    func formatDelta(_ delta: Double, units: MeasurementUnitPreference = .current) -> String {
         switch self {
         case .speed:
-            let r = (delta * 100).rounded() / 100
-            if r == 0 { return "0.00 m/s" }
-            return String(format: "%@%.2f m/s", r > 0 ? "+" : "", r)
+            return units.formatSpeed(metersPerSecond: delta, signed: true)
         case .asymmetry:
             let r = (delta * 10).rounded() / 10
             if r == 0 { return "0.0%" }
             return String(format: "%@%.1f%%", r > 0 ? "+" : "", r)
         case .stepLength:
-            let r = Int(delta.rounded())
-            if r == 0 { return "0 cm" }
-            return "\(r > 0 ? "+" : "")\(r) cm"
+            return units.formatStepLength(cm: delta, signed: true)
         case .steadiness, .doubleSupport:
             let r = Int(delta.rounded())
             if r == 0 { return "0%" }
@@ -464,6 +479,11 @@ struct GaitMetricStatus: Equatable, Sendable, Codable {
     let tier: GaitZoneTier
     let statusText: String
     let sampleCount: Int
+
+    func displayValue(units: MeasurementUnitPreference) -> String {
+        guard let value, value.isFinite else { return "—" }
+        return kind.formatValue(value, units: units)
+    }
 }
 
 struct GaitBiomechanics30dSummary: Equatable, Sendable, Codable {
@@ -552,11 +572,11 @@ struct GaitBiomechanics30dSummary: Equatable, Sendable, Codable {
         let start30d = windowEnd.addingTimeInterval(-30 * 24 * 60 * 60)
         let start7d = windowEnd.addingTimeInterval(-7 * 24 * 60 * 60)
 
-        // Apple Walking Steadiness is already a multi-week rolling score -> use latest valid reading.
+        // Apple Walking Steadiness is already a multi-week rolling score (ingested in 0...100%) -> use latest valid reading.
         let validSteadiness = steadiness30d
             .filter { $0.value.isFinite && $0.date >= start30d && $0.date <= windowEnd && $0.value > 0 }
             .sorted { $0.date < $1.date }
-        let steadinessPct: Double? = validSteadiness.last.map { $0.value <= 1.0 ? $0.value * 100.0 : $0.value }
+        let steadinessPct: Double? = validSteadiness.last?.value
         let steadinessStatus: GaitMetricStatus = {
             guard let pct = steadinessPct else {
                 return GaitMetricStatus(
@@ -587,10 +607,10 @@ struct GaitBiomechanics30dSummary: Equatable, Sendable, Codable {
         }()
 
         // For per-walk metrics, prefer 7-day smoothed mean when available, else 30-day mean.
-        let (asymVal, asymCount) = recentSmoothedMean(
+        // Inputs are already normalized to canonical display units at the HealthKit boundary (% points and cm).
+        let (asymPct, asymCount) = recentSmoothedMean(
             samples: asymmetry30d, start30d: start30d, start7d: start7d, end: windowEnd, allowZero: true
         )
-        let asymPct = asymVal.map { $0 <= 1.0 ? $0 * 100.0 : $0 }
         let asymmetryStatus: GaitMetricStatus = {
             guard let pct = asymPct else {
                 return GaitMetricStatus(
@@ -652,10 +672,9 @@ struct GaitBiomechanics30dSummary: Equatable, Sendable, Codable {
             )
         }()
 
-        let (stepMeters, stepCount) = recentSmoothedMean(
+        let (stepCm, stepCount) = recentSmoothedMean(
             samples: stepLength30d, start30d: start30d, start7d: start7d, end: windowEnd, allowZero: false
         )
-        let stepCm = stepMeters.map { $0 < 3.0 ? $0 * 100.0 : $0 }
         let stepLengthStatus: GaitMetricStatus = {
             guard let cm = stepCm else {
                 return GaitMetricStatus(
@@ -685,10 +704,9 @@ struct GaitBiomechanics30dSummary: Equatable, Sendable, Codable {
             )
         }()
 
-        let (dsVal, dsCount) = recentSmoothedMean(
+        let (dsPct, dsCount) = recentSmoothedMean(
             samples: doubleSupport30d, start30d: start30d, start7d: start7d, end: windowEnd, allowZero: false
         )
-        let dsPct = dsVal.map { $0 <= 1.0 ? $0 * 100.0 : $0 }
         let doubleSupportStatus: GaitMetricStatus = {
             guard let pct = dsPct else {
                 return GaitMetricStatus(
@@ -750,12 +768,8 @@ struct GaitBiomechanics30dSummary: Equatable, Sendable, Codable {
             stepPadding: 0.15,
             defaultRange: 0.8...1.8
         )
-        let normalizedStepSamples = stepLength30d.map { sample in
-            let cm = sample.value < 3.0 ? sample.value * 100.0 : sample.value
-            return TimedQuantitySample(date: sample.date, value: cm)
-        }
         let stepLengthSeries = CardioSeriesSummary.build(
-            samples: normalizedStepSamples,
+            samples: stepLength30d,
             windowStart: start30d,
             windowEnd: windowEnd,
             stepPadding: 5,
@@ -807,38 +821,18 @@ struct GaitBiomechanicsCardView: View {
     var dexaBodyFatPercent: Double? = nil
 
     @AppStorage("cardCollapsed_gait") private var isCollapsed = false
-    @AppStorage(GaitProfileOverrides.formStorageKey) private var formOverrideRaw = "auto"
-    @AppStorage(GaitProfileOverrides.buildStorageKey) private var buildOverrideRaw = "auto"
-    @AppStorage(GaitProfileOverrides.heightStorageKey) private var heightOverrideCmRaw: Double = 0
-    @AppStorage(GaitProfileOverrides.weightStorageKey) private var weightOverrideKgRaw: Double = 0
+    @MeasurementUnitsSetting private var unitPref
+    @ObservedObject private var designSystem = DesignSystemStore.shared
+    @ObservedObject private var bodyProfileStore = BodyProfileStore.shared
     @State private var focusedMetric: GaitMetricKind?
     @State private var isShowingProfileSheet = false
     @State private var selectedSpeedPoint: CardioMetricPoint?
     @State private var selectedStepPoint: CardioMetricPoint?
-    @State private var scale: ChartTimeScale = .month
-    @State private var periodOffset: Int = 0
-    @State private var comparisonMode: PeriodComparisonMode = .off
-    @State private var explorerSummary: ComparisonMetricSummary?
-    @State private var isExplorerLoading = false
+    @State private var explorer = PeriodExplorerState<ComparisonMetricSummary>(scale: .month)
     @State private var selectedExplorerPoint: TimeSeriesBucketPoint?
 
     private var overridesBinding: Binding<GaitProfileOverrides> {
-        Binding(
-            get: {
-                GaitProfileOverrides(
-                    formRaw: formOverrideRaw,
-                    buildRaw: buildOverrideRaw,
-                    heightCmRaw: heightOverrideCmRaw,
-                    weightKgRaw: weightOverrideKgRaw
-                )
-            },
-            set: { updated in
-                formOverrideRaw = updated.formRawValue
-                buildOverrideRaw = updated.buildRawValue
-                heightOverrideCmRaw = updated.heightRawValue
-                weightOverrideKgRaw = updated.weightRawValue
-            }
-        )
+        bodyProfileStore.overridesBinding
     }
 
     private var effectiveDetectedProfile: DetectedBodyProfile {
@@ -857,57 +851,29 @@ struct GaitBiomechanicsCardView: View {
     }
 
     private var isDefaultDualChartMode: Bool {
-        scale == .month && periodOffset == 0 && comparisonMode == .off && focusedMetric == nil
-    }
-
-    private var resolvedWindow: ResolvedPeriodWindow {
-        ResolvedPeriodWindow.resolve(
-            scale: scale,
-            periodOffset: periodOffset,
-            comparison: comparisonMode
-        )
+        explorer.isDefaultWindow(scale: .month) && focusedMetric == nil
     }
 
     private var queryTaskKey: String {
-        "\(activeChartMetric.rawValue)|\(isDefaultDualChartMode)|\(scale.rawValue)|\(periodOffset)|\(comparisonMode.rawValue)|\(isAuthorized)"
+        explorer.taskKey(authorized: isAuthorized, extra: "\(activeChartMetric.rawValue)|\(isDefaultDualChartMode)")
     }
 
     var body: some View {
-        let window = explorerSummary?.window ?? resolvedWindow
+        let window = explorer.summary?.window ?? explorer.resolvedWindow
         let chartKind = activeChartMetric
 
         CollapsibleCard(isCollapsed: $isCollapsed, accessibilityTitle: "Gait & Biomechanics") {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Image(systemName: "figure.walk")
-                        .font(.subheadline)
-                        .foregroundColor(AppTheme.Colors.teal)
-                    Text("Gait & Biomechanics")
-                        .font(.system(.headline, design: .rounded))
-                        .foregroundColor(.primary)
-                }
-
-                Text(subtitleText)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .lineLimit(2)
-            }
+            DesignCardHeader(
+                title: "Gait & Biomechanics",
+                subtitle: subtitleText
+            )
         } headerTrailing: {
             if let summary, summary.hasAnyData {
-                Text(summary.overallBadgeText)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundColor(summary.overallTier.color)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        Capsule()
-                            .fill(summary.overallTier.color.opacity(0.14))
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(summary.overallTier.color.opacity(0.32), lineWidth: 0.75)
-                    )
-                    .padding(.top, 2)
+                DesignHeaderBadge(
+                    text: summary.overallBadgeText,
+                    tint: summary.overallTier.color,
+                    alwaysPill: true
+                )
             }
         } content: {
             if !isAuthorized {
@@ -921,9 +887,7 @@ struct GaitBiomechanicsCardView: View {
                 metricGrid(summary)
 
                 PeriodComparisonBar(
-                    scale: $scale,
-                    periodOffset: $periodOffset,
-                    comparisonMode: $comparisonMode,
+                    state: $explorer,
                     window: window,
                     accent: AppTheme.Colors.teal,
                     deltaBadgeText: explorerDeltaText(kind: chartKind, window: window),
@@ -942,13 +906,9 @@ struct GaitBiomechanicsCardView: View {
                                     windowStart: summary.windowStart,
                                     windowEnd: summary.windowEnd,
                                     selectedPoint: $selectedSpeedPoint,
-                                    formatValue: { String(format: "%.2f m/s", $0) },
-                                    formatAxis: { String(format: "%.1f", $0) },
-                                    formatDelta: { delta in
-                                        let r = (delta * 100).rounded() / 100
-                                        if r == 0 { return "0.00" }
-                                        return String(format: "%@%.2f m/s", r > 0 ? "+" : "", r)
-                                    }
+                                    formatValue: { GaitMetricKind.speed.formatValue($0, units: unitPref) },
+                                    formatAxis: { GaitMetricKind.speed.formatAxisValue($0, units: unitPref) },
+                                    formatDelta: { GaitMetricKind.speed.formatDelta($0, units: unitPref) }
                                 )
                             }
 
@@ -961,18 +921,14 @@ struct GaitBiomechanicsCardView: View {
                                     windowStart: summary.windowStart,
                                     windowEnd: summary.windowEnd,
                                     selectedPoint: $selectedStepPoint,
-                                    formatValue: { "\(Int($0.rounded())) cm" },
-                                    formatAxis: { "\(Int($0.rounded()))" },
-                                    formatDelta: { delta in
-                                        let r = Int(delta.rounded())
-                                        if r == 0 { return "0 cm" }
-                                        return "\(r > 0 ? "+" : "")\(r) cm"
-                                    }
+                                    formatValue: { GaitMetricKind.stepLength.formatValue($0, units: unitPref) },
+                                    formatAxis: { GaitMetricKind.stepLength.formatAxisValue($0, units: unitPref) },
+                                    formatDelta: { GaitMetricKind.stepLength.formatDelta($0, units: unitPref) }
                                 )
                             }
                         }
                     }
-                } else if let explorer = explorerSummary, !explorer.isEmpty {
+                } else if let periodData = explorer.summary, !periodData.isEmpty {
                     let metricTint = summary.metric(for: chartKind).tier == .noData
                         ? AppTheme.Colors.teal
                         : summary.metric(for: chartKind).tier.color
@@ -982,7 +938,7 @@ struct GaitBiomechanicsCardView: View {
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(metricTint)
                             Text(chartKind.title)
-                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .font(.system(size: 12, weight: .semibold, design: AppTheme.Typography.fontDesign))
                                 .foregroundColor(.primary)
                             Text("· \(window.primaryShortLabel)")
                                 .font(.caption2)
@@ -990,41 +946,32 @@ struct GaitBiomechanicsCardView: View {
                             Spacer()
                             if let pt = selectedExplorerPoint {
                                 let dStr = MultiScaleComparisonLineChart.formatPointDate(pt.originalDate, scale: window.scale)
-                                Text("\(dStr) · \(chartKind.formatValue(pt.value))")
-                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                Text("\(dStr) · \(chartKind.formatValue(pt.value, units: unitPref))")
+                                    .font(.system(size: 11, weight: .semibold, design: AppTheme.Typography.fontDesign))
                                     .foregroundColor(metricTint)
                                     .monospacedDigit()
-                            } else if let avg = explorer.primaryAverage {
-                                Text("Avg \(chartKind.formatValue(avg))")
-                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            } else if let avg = periodData.primaryAverage {
+                                Text("Avg \(chartKind.formatValue(avg, units: unitPref))")
+                                    .font(.system(size: 11, weight: .semibold, design: AppTheme.Typography.fontDesign))
                                     .foregroundColor(.secondary)
                                     .monospacedDigit()
                             }
                         }
 
                         MultiScaleComparisonLineChart(
-                            summary: explorer,
+                            summary: periodData,
                             seriesTitle: chartKind.title,
                             accent: metricTint,
-                            formatValue: { chartKind.formatValue($0) },
-                            formatAxisValue: { chartKind.formatAxisValue($0) },
+                            formatValue: { chartKind.formatValue($0, units: unitPref) },
+                            formatAxisValue: { chartKind.formatAxisValue($0, units: unitPref) },
                             selectedPoint: $selectedExplorerPoint
                         )
                         .frame(height: 155)
                     }
-                } else if isExplorerLoading {
-                    HStack {
-                        Spacer()
-                        ProgressView()
-                            .padding(.vertical, 28)
-                        Spacer()
-                    }
+                } else if explorer.isLoading {
+                    PeriodCardLoadingPlaceholder(verticalPadding: 28)
                 } else {
-                    Text("No \(chartKind.title) readings in \(window.primaryLabel.lowercased()).")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 20)
+                    PeriodCardEmptyPlaceholder("No \(chartKind.title) readings in \(window.primaryLabel.lowercased()).", font: .caption, verticalPadding: 20)
                 }
 
                 HStack(spacing: 12) {
@@ -1039,23 +986,10 @@ struct GaitBiomechanicsCardView: View {
                 }
                 .padding(.top, 2)
             } else if isLoading {
-                HStack {
-                    Spacer()
-                    ProgressView()
-                        .padding(.vertical, 48)
-                    Spacer()
-                }
+                PeriodCardLoadingPlaceholder()
             } else {
-                Text("No walking gait or biomechanics data recorded in the last 30 days.")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 36)
+                PeriodCardEmptyPlaceholder("No walking gait or biomechanics data recorded in the last 30 days.")
             }
-        }
-        .onChange(of: queryTaskKey) {
-            selectedExplorerPoint = nil
         }
         .sheet(isPresented: $isShowingProfileSheet) {
             GaitBodyProfileSheet(
@@ -1065,38 +999,27 @@ struct GaitBiomechanicsCardView: View {
             )
             .presentationDetents([.medium, .large])
         }
-        .task(id: queryTaskKey) {
-            guard isAuthorized, !isDefaultDualChartMode,
-                  let vitalsStore, let healthStore else {
-                explorerSummary = nil
-                isExplorerLoading = false
-                return
-            }
-            isExplorerLoading = true
-            let win = resolvedWindow
-            let loaded = await vitalsStore.loadGaitComparison(
-                healthStore: healthStore,
-                kind: activeChartMetric,
-                window: win
-            )
-            guard !Task.isCancelled else { return }
-            withAnimation(AppTheme.Animations.chartUpdate) {
-                explorerSummary = loaded
-                isExplorerLoading = false
-            }
+        .periodExplorerTask(
+            id: queryTaskKey,
+            isEnabled: isAuthorized && !isDefaultDualChartMode && vitalsStore != nil && healthStore != nil,
+            state: $explorer,
+            onResetSelection: { selectedExplorerPoint = nil }
+        ) { win in
+            guard let vitalsStore, let healthStore else { return nil }
+            return await vitalsStore.loadGaitComparison(healthStore: healthStore, kind: activeChartMetric, window: win)
         }
     }
 
     private func explorerDeltaText(kind: GaitMetricKind, window: ResolvedPeriodWindow) -> String? {
-        guard !isDefaultDualChartMode, let delta = explorerSummary?.delta else { return nil }
+        guard !isDefaultDualChartMode, let delta = explorer.summary?.delta else { return nil }
         if window.hasComparison, let compShort = window.comparisonShortLabel {
-            return "\(kind.formatDelta(delta)) vs \(compShort)"
+            return "\(kind.formatDelta(delta, units: unitPref)) vs \(compShort)"
         }
-        return "\(kind.formatDelta(delta)) \(window.primaryShortLabel)"
+        return "\(kind.formatDelta(delta, units: unitPref)) \(window.primaryShortLabel)"
     }
 
     private func explorerDeltaColor(kind: GaitMetricKind) -> Color {
-        guard !isDefaultDualChartMode, let delta = explorerSummary?.delta else { return .secondary }
+        guard !isDefaultDualChartMode, let delta = explorer.summary?.delta else { return .secondary }
         let threshold: Double = kind == .speed ? 0.02 : 0.5
         if abs(delta) < threshold { return .secondary }
         let improved = kind.higherIsBetter ? (delta > 0) : (delta < 0)
@@ -1105,9 +1028,18 @@ struct GaitBiomechanicsCardView: View {
 
     private var subtitleText: String {
         if let kind = focusedMetric, let status = summary?.metric(for: kind) {
-            return "\(kind.bodyZoneName) · \(kind.title): \(status.formattedValue) (\(status.statusText))"
+            return "\(kind.bodyZoneName) · \(kind.title): \(status.displayValue(units: unitPref)) (\(status.statusText))"
         }
-        return summary?.insight ?? "30-day walking biomechanics"
+        if let summary {
+            let available = summary.allMetrics.filter { $0.tier != .noData }
+            let flagged = available.filter { $0.tier == .caution || $0.tier == .fair }
+            if flagged.count == 1 {
+                let m = flagged[0]
+                return "\(m.kind.title) is \(m.statusText.lowercased()) (\(m.displayValue(units: unitPref))) — tap a zone to inspect."
+            }
+            return summary.insight
+        }
+        return "30-day walking biomechanics"
     }
 
     // MARK: - Interactive Biomechanical Stencil Stage
@@ -1138,13 +1070,13 @@ struct GaitBiomechanicsCardView: View {
                         let status = data.metric(for: kind)
                         stageBadge(
                             icon: kind.icon,
-                            text: "\(kind.bodyZoneName) · \(status.formattedValue)",
+                            text: "\(kind.bodyZoneName) · \(status.displayValue(units: unitPref))",
                             tint: status.tier.color
                         )
                     } else {
                         stageBadge(
                             icon: "scale.3d",
-                            text: "Tilt \(data.asymmetry.formattedValue)",
+                            text: "Tilt \(data.asymmetry.displayValue(units: unitPref))",
                             tint: data.asymmetry.tier.color
                         )
                     }
@@ -1152,7 +1084,7 @@ struct GaitBiomechanicsCardView: View {
                     if data.stepLength.value != nil {
                         stageBadge(
                             icon: "ruler",
-                            text: "Stride \(data.stepLength.formattedValue)",
+                            text: "Stride \(data.stepLength.displayValue(units: unitPref))",
                             tint: data.stepLength.tier.color
                         )
                     }
@@ -1169,8 +1101,8 @@ struct GaitBiomechanicsCardView: View {
                             Image(systemName: "figure.stand")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(profile.hasAnyOverride ? AppTheme.Colors.teal : .secondary)
-                            Text(profile.compactStageLabel)
-                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            Text(profile.compactStageLabel(units: unitPref))
+                                .font(.system(size: 10, weight: .semibold, design: AppTheme.Typography.fontDesign))
                                 .foregroundColor(.primary.opacity(0.86))
                                 .monospacedDigit()
                             Image(systemName: "slider.horizontal.3")
@@ -1180,11 +1112,11 @@ struct GaitBiomechanicsCardView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(
-                            Capsule()
+                            RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                                 .fill(AppTheme.Colors.cardSurface.opacity(0.92))
                         )
                         .overlay(
-                            Capsule()
+                            RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                                 .strokeBorder(
                                     profile.hasAnyOverride ? AppTheme.Colors.teal.opacity(0.42) : AppTheme.Colors.subtleBorder,
                                     lineWidth: 0.75
@@ -1192,7 +1124,7 @@ struct GaitBiomechanicsCardView: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Customize gait body form, height, and build: \(profile.badgeSummaryText)")
+                    .accessibilityLabel("Customize gait body form, height, and build: \(profile.badgeSummaryText(units: unitPref))")
 
                     Spacer()
                 }
@@ -1210,18 +1142,18 @@ struct GaitBiomechanicsCardView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundColor(tint)
             Text(text)
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .font(.system(size: 10, weight: .semibold, design: AppTheme.Typography.fontDesign))
                 .foregroundColor(.primary.opacity(0.85))
                 .monospacedDigit()
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(
-            Capsule()
+            RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                 .fill(AppTheme.Colors.cardSurface.opacity(0.92))
         )
         .overlay(
-            Capsule()
+            RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                 .strokeBorder(tint.opacity(0.32), lineWidth: 0.75)
         )
     }
@@ -1258,21 +1190,22 @@ struct GaitBiomechanicsCardView: View {
                         .fill(status.tier == .noData ? Color.secondary.opacity(0.35) : tint)
                         .frame(width: 6, height: 6)
                     Text(status.kind.title)
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .font(.system(size: 10.5, weight: .semibold, design: AppTheme.Typography.fontDesign))
                         .foregroundColor(.primary.opacity(0.82))
                         .lineLimit(1)
                         .minimumScaleFactor(0.72)
                 }
 
-                Text(status.formattedValue)
-                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                let displayVal = status.displayValue(units: unitPref)
+                Text(displayVal)
+                    .font(AppTheme.Typography.numericFont(.subheadline, weight: .bold))
                     .foregroundColor(.primary)
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
 
                 Text(status.statusText)
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .font(.system(size: 10, weight: .medium, design: AppTheme.Typography.fontDesign))
                     .foregroundColor(status.tier == .noData ? .secondary : tint)
                     .lineLimit(1)
             }
@@ -1313,7 +1246,7 @@ struct GaitBiomechanicsCardView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(tint)
                 Text(title)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .font(.system(size: 12, weight: .semibold, design: AppTheme.Typography.fontDesign))
                     .foregroundColor(.primary)
                 Text("· 30d")
                     .font(.caption2)
@@ -1323,17 +1256,17 @@ struct GaitBiomechanicsCardView: View {
 
                 if let pt = activePoint {
                     Text("\(pt.date.formatted(.dateTime.month(.abbreviated).day())) · \(formatValue(pt.value))")
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11, weight: .semibold, design: AppTheme.Typography.fontDesign))
                         .foregroundColor(tint)
                         .monospacedDigit()
                 } else if let delta = series.delta {
                     Text(formatDelta(delta))
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11, weight: .semibold, design: AppTheme.Typography.fontDesign))
                         .foregroundColor(delta >= 0 ? AppTheme.Colors.emerald : AppTheme.Colors.coral)
                         .monospacedDigit()
                 } else if let latest = series.latest {
                     Text(formatValue(latest))
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11, weight: .semibold, design: AppTheme.Typography.fontDesign))
                         .foregroundColor(.secondary)
                         .monospacedDigit()
                 }
@@ -1404,7 +1337,7 @@ struct GaitBiomechanicsCardView: View {
                     AxisValueLabel(anchor: .top) {
                         if let date = value.as(Date.self) {
                             Text(date.formatted(.dateTime.month(.abbreviated).day()))
-                                .font(.system(size: 9, weight: .medium, design: .rounded))
+                                .font(.system(size: 9, weight: .medium, design: AppTheme.Typography.fontDesign))
                                 .foregroundColor(.secondary)
                         }
                     }
@@ -1417,7 +1350,7 @@ struct GaitBiomechanicsCardView: View {
                     AxisValueLabel {
                         if let val = value.as(Double.self) {
                             Text(formatAxis(val))
-                                .font(.system(size: 9, weight: .medium, design: .rounded))
+                                .font(.system(size: 9, weight: .medium, design: AppTheme.Typography.fontDesign))
                                 .foregroundColor(.secondary)
                                 .monospacedDigit()
                         }
@@ -1476,35 +1409,73 @@ struct GaitBiomechanicsCardView: View {
 /// realistic hair/facial profile, and athletic compression wear) where individual anatomical
 /// muscle groups illuminate in color according to real HealthKit gait metrics or user tap focus.
 struct GaitSilhouetteCanvas: View {
-    let summary: GaitBiomechanics30dSummary
+    let summary: GaitBiomechanics30dSummary?
     let bodyProfile: ResolvedGaitBodyProfile
     let focusedMetric: GaitMetricKind?
 
+    /// Neutral anatomical stride proportion (`1.0`) when gait summary or step length is absent.
+    static func resolvedStrideScale(for summary: GaitBiomechanics30dSummary?) -> CGFloat {
+        guard let stepCm = summary?.stepLength.value, stepCm.isFinite else { return 1.0 }
+        return CGFloat(min(1.14, max(0.86, stepCm / 67.0)))
+    }
+
+    /// Upright neutral posture (`0.0`) when gait summary is absent or non-finite.
+    static func resolvedVisualInclination(for summary: GaitBiomechanics30dSummary?) -> Double {
+        guard let raw = summary?.visualInclination, raw.isFinite else { return 0.0 }
+        return min(1.0, max(0.0, raw))
+    }
+
+    /// Returns `.noData` for every metric when `summary` is `nil` so no fabricated clinical
+    /// state is highlighted in neutral preview mode.
+    static func resolvedMetricTier(
+        _ kind: GaitMetricKind,
+        in summary: GaitBiomechanics30dSummary?
+    ) -> GaitZoneTier {
+        summary?.metric(for: kind).tier ?? .noData
+    }
+
     @Environment(\.colorScheme) private var colorScheme
+    @MeasurementUnitsSetting private var unitPref
+    @ObservedObject private var designSystem = DesignSystemStore.shared
 
     var body: some View {
         let isDark = (colorScheme == .dark)
+        let activeDesign = designSystem.activeDesign
 
-        Canvas { context, size in
+        Canvas(opaque: false, rendersAsynchronously: true) { context, size in
             guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite else { return }
 
             let cx = size.width * 0.50
             let groundY = size.height - 19
             let scale = min(0.98, max(0.66, (size.height - 56) / 164.0))
 
-            // Monochrome anatomical écorché palette (adapts cleanly to Dark and Light themes)
-            let skinLight = isDark ? Color(white: 0.90) : Color(white: 0.97)
-            let skinMid   = isDark ? Color(white: 0.72) : Color(white: 0.83)
-            let skinDeep  = isDark ? Color(white: 0.49) : Color(white: 0.64)
-            let tendonCol = isDark ? Color(white: 0.86) : Color(white: 0.95)
-            let farDim    = isDark ? 0.72 : 0.84
+            // Design-matched palettes (adapting cleanly across Light & Dark)
+            let ink = AnatomicalSilhouettePalette.ink
+            let ochre = AnatomicalSilhouettePalette.ochre
+            let teal = AnatomicalSilhouettePalette.teal
+            let sageWash = AnatomicalSilhouettePalette.sageWash
+            let terracottaWash = AnatomicalSilhouettePalette.terracottaWash
 
-            let shortsBase = isDark ? Color(white: 0.19) : Color(white: 0.23)
-            let shortsHi   = isDark ? Color(white: 0.31) : Color(white: 0.36)
-            let hairDark   = isDark ? Color(white: 0.18) : Color(white: 0.20)
-            let hairSheen  = isDark ? Color(white: 0.38) : Color(white: 0.42)
-            let outlineInk = isDark ? Color(white: 0.13) : Color(white: 0.22)
-            let septumInk  = isDark ? Color(white: 0.25).opacity(0.82) : Color(white: 0.34).opacity(0.72)
+            let farDim: Double = {
+                switch activeDesign {
+                case .warmArchival: return isDark ? 0.70 : 0.78
+                case .botanicalJournal: return isDark ? 0.74 : 0.80
+                case .archivalTerminal: return 0.75
+                }
+            }()
+
+            let outlineInk = AnatomicalSilhouettePalette.outlineColor(for: activeDesign)
+            let outlineWidth = AnatomicalSilhouettePalette.outlineWidth(for: activeDesign)
+            let septumInk: Color = {
+                switch activeDesign {
+                case .warmArchival: return ink.opacity(isDark ? 0.30 : 0.28)
+                case .botanicalJournal: return ink.opacity(0.40)
+                case .archivalTerminal: return ink.opacity(0.24)
+                }
+            }()
+            let wireMeshInk = ink.opacity(isDark ? 0.22 : 0.20)
+            let hairDark = ink.opacity(isDark ? 0.26 : 0.22)
+            let hairSheen = ink.opacity(isDark ? 0.14 : 0.12)
 
             let fem = bodyProfile.form.femininityFactor      // 0.0 male ... 1.0 female
             let bWidth = bodyProfile.build.widthScale         // 0.84 ... 1.28
@@ -1513,12 +1484,9 @@ struct GaitSilhouetteCanvas: View {
             let limbScale = bodyProfile.limbLengthScale       // ~0.86 ... ~1.14
             let torsoScale = bodyProfile.torsoLengthScale     // ~0.92 ... ~1.08
 
-            let stepCm = summary.stepLength.value ?? 67.0
-            let strideScale = CGFloat(min(1.14, max(0.86, stepCm / 67.0)))
+            let strideScale = Self.resolvedStrideScale(for: summary)
 
-            let clampedInclination = summary.visualInclination.isFinite
-                ? min(1.0, max(0.0, summary.visualInclination))
-                : 0.0
+            let clampedInclination = Self.resolvedVisualInclination(for: summary)
             let leanRadians = clampedInclination * 0.135
 
             let hipY: CGFloat = 75.5 * limbScale
@@ -1539,25 +1507,27 @@ struct GaitSilhouetteCanvas: View {
             }
 
             // Helper returning `(color, fillOpacity, isHighlighted)` for a specific anatomical muscle group.
-            // Mirrors exercise-anatomy illustrations: base figure stays neutral monochrome while active,
-            // tapped, or flagged muscle bellies glow in saturated anatomical pigment.
             func muscleTint(_ kind: GaitMetricKind) -> (color: Color, opacity: Double, active: Bool) {
+                guard let summary else {
+                    return (GaitZoneTier.noData.color, 0.0, false)
+                }
                 let status = summary.metric(for: kind)
                 let baseColor = status.tier.color
+                let styleGain: Double = (activeDesign == .archivalTerminal) ? 0.42 : (activeDesign == .botanicalJournal ? 0.68 : 0.62)
                 if let focused = focusedMetric {
                     if focused == kind {
-                        return (baseColor, status.tier == .noData ? 0.55 : 0.84, true)
+                        return (baseColor, (status.tier == .noData ? 0.50 : 0.78) * styleGain, true)
                     } else {
                         return (baseColor, 0.0, false)
                     }
                 }
                 switch status.tier {
                 case .caution:
-                    return (baseColor, 0.82, true)
+                    return (baseColor, 0.76 * styleGain, true)
                 case .fair:
-                    return (baseColor, 0.72, true)
+                    return (baseColor, 0.66 * styleGain, true)
                 case .optimal:
-                    return (baseColor, 0.34, false)
+                    return (baseColor, 0.34 * styleGain, false)
                 case .noData:
                     return (baseColor, 0.0, false)
                 }
@@ -1577,14 +1547,93 @@ struct GaitSilhouetteCanvas: View {
             let neckTopY = shoulderY + 6.8
             let crownY = neckTopY + 17.8
 
+            // Helper to fill any anatomical limb/body path in the active design's base wash
+            func fillAnatomicalBase(in ctx: inout GraphicsContext, path: Path, isFar: Bool = false) {
+                let mult = isFar ? farDim : 1.0
+                switch activeDesign {
+                case .warmArchival:
+                    ctx.fill(path, with: .color(ink.opacity((isDark ? 0.08 : 0.05) * mult)))
+                case .botanicalJournal:
+                    ctx.fill(
+                        path,
+                        with: .linearGradient(
+                            AnatomicalSilhouettePalette.botanicalBaseGradient(
+                                ochreOpacity: (isDark ? 0.18 : 0.16) * mult,
+                                sageOpacity: (isDark ? 0.13 : 0.11) * mult,
+                                terracottaOpacity: (isDark ? 0.15 : 0.13) * mult
+                            ),
+                            startPoint: map(-18, crownY),
+                            endPoint: map(32, 0)
+                        )
+                    )
+                case .archivalTerminal:
+                    ctx.fill(path, with: .color(ink.opacity(0.05 * mult)))
+                }
+            }
+
+            // Helper to draw Warm Archival topographic wireframe mesh clipped inside a limb/body path
+            func drawTopographicWireMesh(in clipCtx: inout GraphicsContext, isFar: Bool = false) {
+                guard activeDesign == .warmArchival else { return }
+                var mesh = Path()
+                let stepY: CGFloat = 7.5 * scale
+                let topScreen = map(0, crownY).y
+                var y = topScreen + stepY
+                while y < groundY {
+                    mesh.move(to: CGPoint(x: cx - 64 * scale, y: y))
+                    mesh.addQuadCurve(
+                        to: CGPoint(x: cx + 64 * scale, y: y),
+                        control: CGPoint(x: cx, y: y + 3.2 * scale)
+                    )
+                    y += stepY
+                }
+                let stepX: CGFloat = 7.0 * scale
+                var x = cx - 48 * scale
+                while x <= cx + 48 * scale {
+                    mesh.move(to: CGPoint(x: x, y: topScreen))
+                    mesh.addQuadCurve(
+                        to: CGPoint(x: x + 4.0 * scale, y: groundY),
+                        control: CGPoint(x: x - 3.0 * scale, y: (topScreen + groundY) * 0.5)
+                    )
+                    x += stepX
+                }
+                clipCtx.stroke(mesh, with: .color(wireMeshInk.opacity(isFar ? 0.65 : 1.0)), lineWidth: 0.55)
+            }
+
             // =========================================================================
-            // 1. SOFT STUDIO FLOOR HORIZON, CONTACT SHADOW & DISCREET STATURE RULER
+            // 1. DESIGN-MATCHED FLOOR HORIZON, STAGE BRACKETS & STATURE RULER
             // =========================================================================
+            if activeDesign == .archivalTerminal {
+                // Sharp flush viewfinder corner ticks
+                AnatomicalSilhouettePrimitives.drawViewfinderCornerTicks(
+                    in: &context,
+                    size: size,
+                    pad: 5.0,
+                    tickLength: 9.0,
+                    color: ink.opacity(0.36),
+                    style: StrokeStyle(lineWidth: 0.85)
+                )
+            } else if activeDesign == .warmArchival {
+                // Subtle archival stage framing brackets flanking the walking silhouette
+                let leftX = max(12, cx - 72 * scale)
+                let rightX = min(size.width - 12, cx + 72 * scale)
+                let topB = max(28, map(0, crownY).y + 2)
+                let botB = groundY - 4
+                AnatomicalSilhouettePrimitives.drawSideBrackets(
+                    in: &context,
+                    leftX: leftX,
+                    rightX: rightX,
+                    bands: [(topY: topB, bottomY: botB)],
+                    tickLength: 5.5,
+                    color: ink.opacity(0.28),
+                    style: StrokeStyle(lineWidth: 0.8)
+                )
+            }
+
             let floorBand = CGRect(x: 8, y: groundY, width: size.width - 16, height: size.height - groundY)
             context.fill(
                 Path(floorBand),
                 with: .linearGradient(
-                    Gradient(colors: [Color.primary.opacity(isDark ? 0.07 : 0.06), Color.clear]),
+                    Gradient(colors: [ink.opacity(isDark ? 0.06 : 0.045), Color.clear]),
                     startPoint: CGPoint(x: cx, y: groundY),
                     endPoint: CGPoint(x: cx, y: size.height)
                 )
@@ -1614,17 +1663,24 @@ struct GaitSilhouetteCanvas: View {
                     lineWidth: isCrown ? 1.2 : 0.75
                 )
             }
+            let rulerFont: Font = {
+                switch activeDesign {
+                case .warmArchival: return .system(size: 8.5, weight: .semibold, design: AppTheme.Typography.fontDesign(for: activeDesign))
+                case .botanicalJournal: return .system(size: 8.5, weight: .medium, design: .serif)
+                case .archivalTerminal: return .system(size: 8.0, weight: .semibold, design: .monospaced)
+                }
+            }()
             context.draw(
-                Text("\(Int(bodyProfile.heightCm.rounded())) cm")
-                    .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                Text(unitPref.formatHeight(cm: bodyProfile.heightCm))
+                    .font(rulerFont)
                     .foregroundColor(.secondary),
                 at: CGPoint(x: rulerX - 9, y: crownScreenY),
                 anchor: .trailing
             )
             if let weightKg = bodyProfile.weightKg {
                 context.draw(
-                    Text(ResolvedGaitBodyProfile.formatCompactWeight(weightKg))
-                        .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                    Text(ResolvedGaitBodyProfile.formatCompactWeight(weightKg, units: unitPref))
+                        .font(rulerFont)
                         .foregroundColor(.secondary.opacity(0.85)),
                     at: CGPoint(x: rulerX - 9, y: crownScreenY + 11.5),
                     anchor: .trailing
@@ -1637,8 +1693,8 @@ struct GaitSilhouetteCanvas: View {
             plumb.addLine(to: CGPoint(x: cx, y: groundY))
             context.stroke(
                 plumb,
-                with: .color(Color.secondary.opacity(0.18)),
-                style: StrokeStyle(lineWidth: 0.9, dash: [3, 3])
+                with: .color(ink.opacity(activeDesign == .archivalTerminal ? 0.34 : 0.16)),
+                style: StrokeStyle(lineWidth: activeDesign == .archivalTerminal ? 0.8 : 0.85, dash: [3, 3])
             )
 
             // Ground shadow & subtle plantar pressure glow
@@ -1646,7 +1702,7 @@ struct GaitSilhouetteCanvas: View {
             context.fill(
                 Path(ellipseIn: CGRect(x: cx - shadowSpan * 0.47, y: groundY - 2.8, width: shadowSpan, height: 6.2)),
                 with: .radialGradient(
-                    Gradient(colors: [Color.black.opacity(isDark ? 0.38 : 0.16), Color.clear]),
+                    Gradient(colors: [Color.black.opacity(isDark ? 0.32 : 0.12), Color.clear]),
                     center: CGPoint(x: cx + 2 * scale, y: groundY + 0.5),
                     startRadius: 2,
                     endRadius: shadowSpan * 0.52
@@ -1655,25 +1711,31 @@ struct GaitSilhouetteCanvas: View {
 
             let trailPlantX = map(-21.5 * strideScale, 0).x
             let leadHeelX = map(30.5 * strideScale, 0).x
-            if shinPlantarOverlay.opacity > 0 {
+            if shinPlantarOverlay.opacity > 0 || activeDesign == .warmArchival {
+                let plantarColor = shinPlantarOverlay.opacity > 0 ? shinPlantarOverlay.color : teal
+                let plantarAlpha = shinPlantarOverlay.opacity > 0 ? shinPlantarOverlay.opacity * 0.48 : 0.24
                 for fx in [trailPlantX, leadHeelX] {
                     let glowRect = CGRect(x: fx - 12 * scale, y: groundY - 2.4, width: 24 * scale, height: 4.8)
                     context.fill(
                         Path(ellipseIn: glowRect),
-                        with: .color(shinPlantarOverlay.color.opacity(shinPlantarOverlay.opacity * 0.45))
+                        with: .color(plantarColor.opacity(plantarAlpha))
                     )
                 }
             }
 
-            // Subtle stride span bracket along ground
-            if focusedMetric == .stepLength || summary.stepLength.tier != .optimal {
+            // Stride span bracket / arc along ground (only shown when real gait summary data exists)
+            if let summary,
+               focusedMetric == .stepLength || summary.stepLength.tier != .optimal || activeDesign != .botanicalJournal {
                 var strideBracket = Path()
                 strideBracket.move(to: CGPoint(x: trailPlantX + 6 * scale, y: groundY + 5))
                 strideBracket.addLine(to: CGPoint(x: leadHeelX - 4 * scale, y: groundY + 5))
+                let strideColor = (focusedMetric == .stepLength || summary.stepLength.tier != .optimal)
+                    ? summary.stepLength.tier.color
+                    : (activeDesign == .warmArchival ? ochre : teal)
                 context.stroke(
                     strideBracket,
-                    with: .color(summary.stepLength.tier.color.opacity(0.65)),
-                    style: StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [3, 2.5])
+                    with: .color(strideColor.opacity(0.62)),
+                    style: StrokeStyle(lineWidth: 1.15, lineCap: .round, dash: [3, 2.5])
                 )
             }
 
@@ -1763,15 +1825,14 @@ struct GaitSilhouetteCanvas: View {
             )
             farArm.closeSubpath()
 
-            context.fill(
-                farArm,
-                with: .linearGradient(
-                    Gradient(colors: [skinMid.opacity(farDim), skinDeep.opacity(farDim)]),
-                    startPoint: map(fShoulder.x, fShoulder.y, pivotUpperBody: true),
-                    endPoint: mapFarHand(8.0, -1.0)
-                )
-            )
-            context.stroke(farArm, with: .color(outlineInk.opacity(0.75)), lineWidth: 0.9)
+            fillAnatomicalBase(in: &context, path: farArm, isFar: true)
+            if activeDesign == .warmArchival {
+                context.drawLayer { farArmClip in
+                    farArmClip.clip(to: farArm)
+                    drawTopographicWireMesh(in: &farArmClip, isFar: true)
+                }
+            }
+            context.stroke(farArm, with: .color(outlineInk.opacity(0.75)), lineWidth: max(0.85, outlineWidth - 0.15))
 
             // Trailing (left) leg — continuous bare anatomical leg + foot in push-off
             let tKneeX = -10.2 * strideScale
@@ -1831,16 +1892,9 @@ struct GaitSilhouetteCanvas: View {
             )
             backLeg.closeSubpath()
 
-            context.fill(
-                backLeg,
-                with: .linearGradient(
-                    Gradient(colors: [skinLight.opacity(farDim), skinMid.opacity(farDim), skinDeep.opacity(farDim)]),
-                    startPoint: map(2, hipY - 6),
-                    endPoint: map(tAnkleX - 4, 4)
-                )
-            )
+            fillAnatomicalBase(in: &context, path: backLeg, isFar: true)
 
-            // Trailing calf muscle + trailing compression shorts leg clipped strictly inside `backLeg`
+            // Trailing calf muscle + wireframe mesh clipped strictly inside `backLeg`
             context.drawLayer { backLegClip in
                 backLegClip.clip(to: backLeg)
 
@@ -1855,28 +1909,12 @@ struct GaitSilhouetteCanvas: View {
                     backCalf.addLine(to: map(tMidShinX + 0.5, tAnkleY + 11.5 * limbScale))
                     backCalf.addLine(to: map(tKneeX + 0.2, tKneeY - 3.5 * limbScale))
                     backCalf.closeSubpath()
-                    backLegClip.fill(backCalf, with: .color(calfDeltoidOverlay.color.opacity(calfDeltoidOverlay.opacity * 0.72)))
+                    backLegClip.fill(backCalf, with: .color(calfDeltoidOverlay.color.opacity(calfDeltoidOverlay.opacity * 0.75)))
                 }
 
-                // Trailing shorts leg cuff (perpendicular to trailing femur angle, 100% flush with `backLeg`)
-                let trailCuffBack = map(-13.0 * bWidth, hipY - 14.2 * limbScale)
-                let trailCuffFront = map(5.0 * bWidth, hipY - 18.0 * limbScale)
-                let trailCuffCtrl = map(-3.5 * bWidth, hipY - 17.2 * limbScale)
-
-                var backShortsLeg = Path()
-                backShortsLeg.move(to: map(-14.0 * bWidth, hipY + 6.0))
-                backShortsLeg.addLine(to: map(6.0 * bWidth, hipY + 6.0))
-                backShortsLeg.addLine(to: trailCuffFront)
-                backShortsLeg.addQuadCurve(to: trailCuffBack, control: trailCuffCtrl)
-                backShortsLeg.closeSubpath()
-                backLegClip.fill(backShortsLeg, with: .color(shortsBase))
-
-                var backCuffHem = Path()
-                backCuffHem.move(to: trailCuffBack)
-                backCuffHem.addQuadCurve(to: trailCuffFront, control: trailCuffCtrl)
-                backLegClip.stroke(backCuffHem, with: .color(outlineInk), lineWidth: 1.0)
+                drawTopographicWireMesh(in: &backLegClip, isFar: true)
             }
-            context.stroke(backLeg, with: .color(outlineInk.opacity(0.82)), lineWidth: 0.95)
+            context.stroke(backLeg, with: .color(outlineInk.opacity(0.80)), lineWidth: max(0.85, outlineWidth - 0.1))
 
             // =========================================================================
             // LAYER 3: UNIFIED CONTINUOUS FOREGROUND BODY (Head + Torso + Pelvis + Leading Leg)
@@ -2028,30 +2066,37 @@ struct GaitSilhouetteCanvas: View {
             )
             bodyAndFrontLeg.closeSubpath()
 
-            // Base 3D monochrome muscle & skin shading across the unified body
-            context.fill(
-                bodyAndFrontLeg,
-                with: .linearGradient(
-                    Gradient(stops: [
-                        .init(color: skinDeep, location: 0.0),
-                        .init(color: skinMid, location: 0.38),
-                        .init(color: skinLight, location: 0.78),
-                        .init(color: tendonCol, location: 1.0)
-                    ]),
-                    startPoint: map(thoracicBackX - 2, hipY),
-                    endPoint: map(leadAnkleX, hipY - 18)
-                )
-            )
+            // Base design-matched fill across the unified body
+            fillAnatomicalBase(in: &context, path: bodyAndFrontLeg, isFar: false)
 
-            // Perpendicular leading-thigh shorts cuff landmarks (shared by Shorts bottom & Quadriceps top!)
+            // Perpendicular leading-thigh shorts cuff landmarks (shared by anatomical hip/quad transition)
             let shortsTopY = hipY + 7.2 * torsoScale
             let leadCuffBack  = map(-3.0 * bWidth, hipY - 21.8 * limbScale)
             let leadCuffFront = map(16.0 * strideScale + thighFrontW, hipY - 14.2 * limbScale)
             let leadCuffCtrl  = map(6.2 * strideScale, hipY - 19.2 * limbScale)
 
-            // All muscles, apparel, and crown hair clipped strictly inside `bodyAndFrontLeg` (0.0px overhang!)
+            // All muscles, washes, wireframe mesh, and crown hair clipped strictly inside `bodyAndFrontLeg`
             context.drawLayer { bodyClip in
                 bodyClip.clip(to: bodyAndFrontLeg)
+
+                // Warm Archival luminous amber radial core glow over torso/visceral center
+                if activeDesign == .warmArchival {
+                    let coreCenter = map(1.5, waistY + 2.5 * torsoScale, pivotUpperBody: true)
+                    let coreR: CGFloat = 20.0 * scale
+                    bodyClip.fill(
+                        Path(ellipseIn: CGRect(x: coreCenter.x - coreR, y: coreCenter.y - coreR * 1.15, width: coreR * 2, height: coreR * 2.3)),
+                        with: .radialGradient(
+                            Gradient(stops: [
+                                .init(color: ochre.opacity(isDark ? 0.56 : 0.46), location: 0.0),
+                                .init(color: ochre.opacity(isDark ? 0.20 : 0.14), location: 0.58),
+                                .init(color: ochre.opacity(0.0), location: 1.0)
+                            ]),
+                            center: coreCenter,
+                            startRadius: 1,
+                            endRadius: coreR * 1.15
+                        )
+                    )
+                }
 
                 // 1. Postural Core Muscle Group (`steadiness`: Obliques & Rectus Abdominis)
                 if coreOverlay.opacity > 0 {
@@ -2064,7 +2109,7 @@ struct GaitSilhouetteCanvas: View {
                     bodyClip.fill(coreMusclePlate, with: .color(coreOverlay.color.opacity(coreOverlay.opacity)))
                 }
 
-                // 2. Quadriceps (`stepLength`) starting cleanly along `leadCuffBack -> leadCuffFront`
+                // 2. Quadriceps (`stepLength`)
                 var quadBelly = Path()
                 quadBelly.move(to: leadCuffBack)
                 quadBelly.addQuadCurve(to: leadCuffFront, control: leadCuffCtrl)
@@ -2076,8 +2121,8 @@ struct GaitSilhouetteCanvas: View {
                 quadBelly.closeSubpath()
                 if thighOverlay.opacity > 0 {
                     bodyClip.fill(quadBelly, with: .color(thighOverlay.color.opacity(thighOverlay.opacity)))
-                } else {
-                    bodyClip.fill(quadBelly, with: .color(skinLight.opacity(0.38)))
+                } else if activeDesign == .botanicalJournal {
+                    bodyClip.fill(quadBelly, with: .color(terracottaWash.opacity(isDark ? 0.20 : 0.18)))
                 }
 
                 // 3. Leading Gastrocnemius & Soleus calf (`speed`)
@@ -2093,8 +2138,8 @@ struct GaitSilhouetteCanvas: View {
                 calfBelly.closeSubpath()
                 if calfDeltoidOverlay.opacity > 0 {
                     bodyClip.fill(calfBelly, with: .color(calfDeltoidOverlay.color.opacity(calfDeltoidOverlay.opacity)))
-                } else {
-                    bodyClip.fill(calfBelly, with: .color(skinDeep.opacity(0.28)))
+                } else if activeDesign == .botanicalJournal {
+                    bodyClip.fill(calfBelly, with: .color(sageWash.opacity(isDark ? 0.22 : 0.18)))
                 }
 
                 // 4. Leading Tibialis Anterior (`doubleSupport`)
@@ -2108,59 +2153,7 @@ struct GaitSilhouetteCanvas: View {
                     bodyClip.fill(tibialis, with: .color(shinPlantarOverlay.color.opacity(shinPlantarOverlay.opacity * 0.85)))
                 }
 
-                // 5. Female Athletic Sports Top (clipped cleanly inside chest/ribcage)
-                if fem >= 0.65 {
-                    var sportsTop = Path()
-                    sportsTop.move(to: map(thoracicBackX - 4.0, chestY + 3.0 * torsoScale, pivotUpperBody: true))
-                    sportsTop.addQuadCurve(
-                        to: map(0.2, shoulderY + 1.2, pivotUpperBody: true),
-                        control: map(-3.2, shoulderY - 1.2, pivotUpperBody: true)
-                    )
-                    sportsTop.addLine(to: map(neckFrontX + 2.0, shoulderY - 1.0, pivotUpperBody: true))
-                    sportsTop.addLine(to: map(chestFrontX + 6.0, chestY, pivotUpperBody: true))
-                    sportsTop.addLine(to: map(chestFrontX + 6.0, underBustY + 0.2 * torsoScale, pivotUpperBody: true))
-                    sportsTop.addQuadCurve(
-                        to: map(lumbarBackX - 5.0, underBustY + 1.4 * torsoScale, pivotUpperBody: true),
-                        control: map(0.0, underBustY - 0.6 * torsoScale, pivotUpperBody: true)
-                    )
-                    sportsTop.closeSubpath()
-                    bodyClip.fill(
-                        sportsTop,
-                        with: .linearGradient(
-                            Gradient(colors: [shortsBase, shortsHi, shortsBase]),
-                            startPoint: map(thoracicBackX, chestY, pivotUpperBody: true),
-                            endPoint: map(chestFrontX, chestY, pivotUpperBody: true)
-                        )
-                    )
-                    bodyClip.stroke(sportsTop, with: .color(outlineInk), lineWidth: 0.9)
-                }
-
-                // 6. Athletic Compression Shorts (Pelvis + Leading Leg — 100% flush with body & thigh contours!)
-                let waistBackPt  = map(lumbarBackX - 5.0, shortsTopY + 1.6 * torsoScale, pivotUpperBody: true)
-                let waistFrontPt = map(hipFrontX + 5.0, shortsTopY - 0.6 * torsoScale, pivotUpperBody: true)
-                let waistCtrlPt  = map(0.5, shortsTopY - 1.1 * torsoScale, pivotUpperBody: true)
-
-                var shorts = Path()
-                shorts.move(to: waistBackPt)
-                shorts.addQuadCurve(to: waistFrontPt, control: waistCtrlPt)
-                shorts.addLine(to: leadCuffFront)
-                shorts.addQuadCurve(to: leadCuffBack, control: leadCuffCtrl)
-                shorts.closeSubpath()
-
-                bodyClip.fill(
-                    shorts,
-                    with: .linearGradient(
-                        Gradient(stops: [
-                            .init(color: shortsBase, location: 0.0),
-                            .init(color: shortsHi, location: 0.36),
-                            .init(color: shortsBase, location: 1.0)
-                        ]),
-                        startPoint: map(gluteBackX - 2, hipY),
-                        endPoint: map(hipFrontX + 6, hipY - 10)
-                    )
-                )
-
-                // Gluteus Medius / Maximus Stabilizer Overlay (`asymmetry`)
+                // 5. Gluteus Medius / Maximus Stabilizer Overlay (`asymmetry`)
                 if gluteOverlay.opacity > 0 {
                     var gluteFan = Path()
                     gluteFan.move(to: map(lumbarBackX - 3.0, shortsTopY + 1.2 * torsoScale, pivotUpperBody: true))
@@ -2174,61 +2167,67 @@ struct GaitSilhouetteCanvas: View {
                         control2: map(-1.5 * bWidth, hipY - 8.5)
                     )
                     gluteFan.closeSubpath()
-                    bodyClip.fill(gluteFan, with: .color(gluteOverlay.color.opacity(gluteOverlay.opacity * 0.78)))
+                    bodyClip.fill(gluteFan, with: .color(gluteOverlay.color.opacity(gluteOverlay.opacity * 0.82)))
                 }
 
-                // Crisp shorts waistband, leading thigh cuff hem, and subtle lateral seam
-                var shortsSeams = Path()
-                shortsSeams.move(to: waistBackPt)
-                shortsSeams.addQuadCurve(to: waistFrontPt, control: waistCtrlPt)
-                shortsSeams.move(to: leadCuffBack)
-                shortsSeams.addQuadCurve(to: leadCuffFront, control: leadCuffCtrl)
-                bodyClip.stroke(shortsSeams, with: .color(outlineInk), lineWidth: 1.0)
+                // 6. Warm Archival topographic wireframe mesh clipped cleanly inside body & leg
+                drawTopographicWireMesh(in: &bodyClip, isFar: false)
 
-                // 7. Crown Hair clipped cleanly inside cranial vault
-                if fem >= 0.65 {
-                    var crownHair = Path()
-                    crownHair.move(to: map(browOut - 1.6, crownY - 3.6, pivotUpperBody: true))
-                    crownHair.addLine(to: map(browOut, crownY + 3.0, pivotUpperBody: true))
-                    crownHair.addLine(to: map(-12.0, crownY + 3.0, pivotUpperBody: true))
-                    crownHair.addLine(to: map(-10.0, neckTopY + 1.4, pivotUpperBody: true))
-                    crownHair.addCurve(
-                        to: map(-1.0, neckTopY + 5.2, pivotUpperBody: true),
-                        control1: map(-5.0, neckTopY + 2.2, pivotUpperBody: true),
-                        control2: map(-2.6, neckTopY + 3.8, pivotUpperBody: true)
-                    )
-                    crownHair.addCurve(
-                        to: map(browOut - 1.6, crownY - 3.6, pivotUpperBody: true),
-                        control1: map(0.2, crownY - 8.2, pivotUpperBody: true),
-                        control2: map(3.2, crownY - 5.2, pivotUpperBody: true)
-                    )
-                    crownHair.closeSubpath()
-                    bodyClip.fill(crownHair, with: .color(hairDark))
-                } else {
-                    var shortFade = Path()
-                    shortFade.move(to: map(browOut - 1.3, crownY - 3.4, pivotUpperBody: true))
-                    shortFade.addLine(to: map(browOut, crownY + 3.0, pivotUpperBody: true))
-                    shortFade.addLine(to: map(-12.0, crownY + 3.0, pivotUpperBody: true))
-                    shortFade.addLine(to: map(-9.5, neckTopY + 3.0, pivotUpperBody: true))
-                    shortFade.addCurve(
-                        to: map(0.2, crownY - 7.2, pivotUpperBody: true),
-                        control1: map(-4.2, neckTopY + 5.8, pivotUpperBody: true),
-                        control2: map(-2.2, crownY - 8.0, pivotUpperBody: true)
-                    )
-                    shortFade.addCurve(
-                        to: map(browOut - 1.3, crownY - 3.4, pivotUpperBody: true),
-                        control1: map(1.8, crownY - 6.2, pivotUpperBody: true),
-                        control2: map(3.8, crownY - 4.4, pivotUpperBody: true)
-                    )
-                    shortFade.closeSubpath()
-                    bodyClip.fill(
-                        shortFade,
-                        with: .linearGradient(
-                            Gradient(colors: [hairDark, hairSheen.opacity(0.65)]),
-                            startPoint: map(-2, crownY, pivotUpperBody: true),
-                            endPoint: map(-2, neckTopY + 3, pivotUpperBody: true)
+                // 7. Subtle pelvic/waistline anatomical seam hint
+                let waistBackPt  = map(lumbarBackX - 5.0, shortsTopY + 1.6 * torsoScale, pivotUpperBody: true)
+                let waistFrontPt = map(hipFrontX + 5.0, shortsTopY - 0.6 * torsoScale, pivotUpperBody: true)
+                let waistCtrlPt  = map(0.5, shortsTopY - 1.1 * torsoScale, pivotUpperBody: true)
+                var pelvicSeam = Path()
+                pelvicSeam.move(to: waistBackPt)
+                pelvicSeam.addQuadCurve(to: waistFrontPt, control: waistCtrlPt)
+                bodyClip.stroke(pelvicSeam, with: .color(septumInk.opacity(0.60)), lineWidth: 0.65)
+
+                // 8. Subtle crown hair shading clipped inside cranial vault
+                if activeDesign != .archivalTerminal {
+                    if fem >= 0.65 {
+                        var crownHair = Path()
+                        crownHair.move(to: map(browOut - 1.6, crownY - 3.6, pivotUpperBody: true))
+                        crownHair.addLine(to: map(browOut, crownY + 3.0, pivotUpperBody: true))
+                        crownHair.addLine(to: map(-12.0, crownY + 3.0, pivotUpperBody: true))
+                        crownHair.addLine(to: map(-10.0, neckTopY + 1.4, pivotUpperBody: true))
+                        crownHair.addCurve(
+                            to: map(-1.0, neckTopY + 5.2, pivotUpperBody: true),
+                            control1: map(-5.0, neckTopY + 2.2, pivotUpperBody: true),
+                            control2: map(-2.6, neckTopY + 3.8, pivotUpperBody: true)
                         )
-                    )
+                        crownHair.addCurve(
+                            to: map(browOut - 1.6, crownY - 3.6, pivotUpperBody: true),
+                            control1: map(0.2, crownY - 8.2, pivotUpperBody: true),
+                            control2: map(3.2, crownY - 5.2, pivotUpperBody: true)
+                        )
+                        crownHair.closeSubpath()
+                        bodyClip.fill(crownHair, with: .color(hairDark))
+                    } else {
+                        var shortFade = Path()
+                        shortFade.move(to: map(browOut - 1.3, crownY - 3.4, pivotUpperBody: true))
+                        shortFade.addLine(to: map(browOut, crownY + 3.0, pivotUpperBody: true))
+                        shortFade.addLine(to: map(-12.0, crownY + 3.0, pivotUpperBody: true))
+                        shortFade.addLine(to: map(-9.5, neckTopY + 3.0, pivotUpperBody: true))
+                        shortFade.addCurve(
+                            to: map(0.2, crownY - 7.2, pivotUpperBody: true),
+                            control1: map(-4.2, neckTopY + 5.8, pivotUpperBody: true),
+                            control2: map(-2.2, crownY - 8.0, pivotUpperBody: true)
+                        )
+                        shortFade.addCurve(
+                            to: map(browOut - 1.3, crownY - 3.4, pivotUpperBody: true),
+                            control1: map(1.8, crownY - 6.2, pivotUpperBody: true),
+                            control2: map(3.8, crownY - 4.4, pivotUpperBody: true)
+                        )
+                        shortFade.closeSubpath()
+                        bodyClip.fill(
+                            shortFade,
+                            with: .linearGradient(
+                                Gradient(colors: [hairDark, hairSheen]),
+                                startPoint: map(-2, crownY, pivotUpperBody: true),
+                                endPoint: map(-2, neckTopY + 3, pivotUpperBody: true)
+                            )
+                        )
+                    }
                 }
             }
 
@@ -2325,8 +2324,12 @@ struct GaitSilhouetteCanvas: View {
             bodyAnatomyInk.move(to: map(-1.2, neckTopY + 1.8, pivotUpperBody: true))
             bodyAnatomyInk.addLine(to: map(neckFrontX - 0.4, shoulderY + 1.8, pivotUpperBody: true))
 
-            context.stroke(bodyAnatomyInk, with: .color(septumInk), style: StrokeStyle(lineWidth: 0.82, lineCap: .round))
-            context.stroke(bodyAndFrontLeg, with: .color(outlineInk), lineWidth: 1.05)
+            context.stroke(
+                bodyAnatomyInk,
+                with: .color(septumInk),
+                style: StrokeStyle(lineWidth: activeDesign == .botanicalJournal ? 0.78 : 0.72, lineCap: .round)
+            )
+            context.stroke(bodyAndFrontLeg, with: .color(outlineInk), lineWidth: outlineWidth)
 
             // =========================================================================
             // LAYER 4: FOREGROUND ARM (Deltoid, Triceps, Narrow Wrist, Thumb & Curled Fingers)
@@ -2407,24 +2410,12 @@ struct GaitSilhouetteCanvas: View {
             )
             nearArm.closeSubpath()
 
-            context.fill(
-                nearArm,
-                with: .linearGradient(
-                    Gradient(stops: [
-                        .init(color: skinLight, location: 0.0),
-                        .init(color: skinMid, location: 0.55),
-                        .init(color: tendonCol, location: 0.85),
-                        .init(color: skinMid, location: 1.0)
-                    ]),
-                    startPoint: map(nShoulder.x + 3, nShoulder.y, pivotUpperBody: true),
-                    endPoint: mapNearHand(8.0, 0.0)
-                )
-            )
+            fillAnatomicalBase(in: &context, path: nearArm, isFar: false)
 
-            // Lateral/Posterior Deltoid cap clipped cleanly inside `nearArm`
-            if calfDeltoidOverlay.opacity > 0 {
-                context.drawLayer { armClip in
-                    armClip.clip(to: nearArm)
+            // Lateral/Posterior Deltoid cap + Warm Archival wireframe mesh clipped cleanly inside `nearArm`
+            context.drawLayer { armClip in
+                armClip.clip(to: nearArm)
+                if calfDeltoidOverlay.opacity > 0 {
                     var deltoidCap = Path()
                     deltoidCap.move(to: map(nShoulder.x - armHalfW - 4.0, nShoulder.y + 4.0, pivotUpperBody: true))
                     deltoidCap.addLine(to: map(nShoulder.x + armHalfW + 4.0, nShoulder.y + 4.0, pivotUpperBody: true))
@@ -2436,6 +2427,7 @@ struct GaitSilhouetteCanvas: View {
                     deltoidCap.closeSubpath()
                     armClip.fill(deltoidCap, with: .color(calfDeltoidOverlay.color.opacity(calfDeltoidOverlay.opacity * 0.88)))
                 }
+                drawTopographicWireMesh(in: &armClip, isFar: false)
             }
 
             // Deltoid sulcus, triceps line & thumb/thenar palmar crease
@@ -2453,8 +2445,98 @@ struct GaitSilhouetteCanvas: View {
                 to: mapNearHand(5.4, 1.45),
                 control: mapNearHand(3.8, 1.35)
             )
-            context.stroke(armAnatomy, with: .color(septumInk), style: StrokeStyle(lineWidth: 0.82, lineCap: .round))
-            context.stroke(nearArm, with: .color(outlineInk), lineWidth: 1.05)
+            context.stroke(
+                armAnatomy,
+                with: .color(septumInk),
+                style: StrokeStyle(lineWidth: activeDesign == .botanicalJournal ? 0.78 : 0.72, lineCap: .round)
+            )
+            context.stroke(nearArm, with: .color(outlineInk), lineWidth: outlineWidth)
+
+            // =========================================================================
+            // LAYER 5: ARCHIVAL TERMINAL KINEMATIC SKELETON & TACTICAL JOINT RETICLES
+            // =========================================================================
+            if activeDesign == .archivalTerminal {
+                let ptShoulder = map(nShoulder.x, nShoulder.y, pivotUpperBody: true)
+                let ptElbow = map(nElbow.x, nElbow.y, pivotUpperBody: true)
+                let ptWrist = map(nWrist.x, nWrist.y, pivotUpperBody: true)
+                let ptHip = map(-1.2, hipY, pivotUpperBody: true)
+                let ptLeadKnee = map(leadKneeX, leadKneeY)
+                let ptLeadAnkle = map(leadAnkleX, leadAnkleY)
+                let ptTrailKnee = map(tKneeX, tKneeY)
+                let ptTrailAnkle = map(tAnkleX, tAnkleY)
+                let ptCrown = map(0, crownY - 6.0, pivotUpperBody: true)
+
+                // Dashed skeletal / kinematic axis lines
+                var kinematicAxes = Path()
+                // Vertebral axis
+                kinematicAxes.move(to: ptCrown)
+                kinematicAxes.addLine(to: ptHip)
+                // Near arm kinematic line
+                kinematicAxes.move(to: ptShoulder)
+                kinematicAxes.addLine(to: ptElbow)
+                kinematicAxes.addLine(to: ptWrist)
+                // Leading leg kinematic line
+                kinematicAxes.move(to: ptHip)
+                kinematicAxes.addLine(to: ptLeadKnee)
+                kinematicAxes.addLine(to: ptLeadAnkle)
+                // Trailing leg kinematic line
+                kinematicAxes.move(to: ptHip)
+                kinematicAxes.addLine(to: ptTrailKnee)
+                kinematicAxes.addLine(to: ptTrailAnkle)
+                context.stroke(
+                    kinematicAxes,
+                    with: .color(ink.opacity(0.36)),
+                    style: StrokeStyle(lineWidth: 0.7, dash: [2.5, 2.0])
+                )
+
+                // Concentric tactical joint reticles mapped to gait biomechanics metrics
+                func drawJointReticle(at center: CGPoint, radius: CGFloat, color: Color, emphasized: Bool) {
+                    AnatomicalSilhouettePrimitives.drawTacticalReticle(
+                        in: &context,
+                        center: center,
+                        radius: radius,
+                        color: color,
+                        emphasized: emphasized,
+                        emphasizedScale: 1.18,
+                        innerRatio: 0.55,
+                        unemphasizedOuterOpacity: 0.68,
+                        emphasizedInnerOpacity: 0.80,
+                        unemphasizedInnerOpacity: 0.52,
+                        unemphasizedDotOpacity: 0.75
+                    )
+                }
+
+                let speedTier = Self.resolvedMetricTier(.speed, in: summary)
+                let asymTier = Self.resolvedMetricTier(.asymmetry, in: summary)
+                let steadinessTier = Self.resolvedMetricTier(.steadiness, in: summary)
+                let stepLengthTier = Self.resolvedMetricTier(.stepLength, in: summary)
+                let doubleSupportTier = Self.resolvedMetricTier(.doubleSupport, in: summary)
+
+                drawJointReticle(
+                    at: ptShoulder,
+                    radius: 6.5,
+                    color: speedTier == .noData ? ochre : speedTier.color,
+                    emphasized: focusedMetric == .speed
+                )
+                drawJointReticle(
+                    at: ptHip,
+                    radius: 7.5,
+                    color: (focusedMetric == .asymmetry ? asymTier.color : (steadinessTier == .noData ? teal : steadinessTier.color)),
+                    emphasized: focusedMetric == .steadiness || focusedMetric == .asymmetry
+                )
+                drawJointReticle(
+                    at: ptLeadKnee,
+                    radius: 6.8,
+                    color: stepLengthTier == .noData ? ochre : stepLengthTier.color,
+                    emphasized: focusedMetric == .stepLength
+                )
+                drawJointReticle(
+                    at: ptLeadAnkle,
+                    radius: 6.0,
+                    color: doubleSupportTier == .noData ? teal : doubleSupportTier.color,
+                    emphasized: focusedMetric == .doubleSupport
+                )
+            }
         }
     }
 }
@@ -2465,24 +2547,11 @@ struct GaitBodyProfileSheet: View {
     let detected: DetectedBodyProfile
     let summaryPreview: GaitBiomechanics30dSummary?
     @Binding var overrides: GaitProfileOverrides
+    @MeasurementUnitsSetting private var unitPref
     @Environment(\.dismiss) private var dismiss
 
     private var resolved: ResolvedGaitBodyProfile {
         ResolvedGaitBodyProfile.resolve(detected: detected, overrides: overrides)
-    }
-
-    private var previewSummary: GaitBiomechanics30dSummary {
-        if let summaryPreview { return summaryPreview }
-        let now = Date()
-        return GaitBiomechanics30dSummary.build(
-            walkingSpeed30d: [TimedQuantitySample(date: now, value: 1.34)],
-            stepLength30d: [TimedQuantitySample(date: now, value: 0.72)],
-            asymmetry30d: [TimedQuantitySample(date: now, value: 0.015)],
-            doubleSupport30d: [TimedQuantitySample(date: now, value: 0.27)],
-            steadiness30d: [TimedQuantitySample(date: now, value: 0.88)],
-            detectedBodyProfile: detected,
-            windowEnd: now
-        )
     }
 
     var body: some View {
@@ -2498,7 +2567,7 @@ struct GaitBodyProfileSheet: View {
                             )
 
                         GaitSilhouetteCanvas(
-                            summary: previewSummary,
+                            summary: summaryPreview,
                             bodyProfile: resolved,
                             focusedMetric: nil
                         )
@@ -2569,7 +2638,7 @@ struct GaitBodyProfileSheet: View {
                                 Text("Custom Height")
                                     .font(.subheadline)
                                 Spacer()
-                                Text(ResolvedGaitBodyProfile.formatHeightWithImperial(customCm))
+                                Text(ResolvedGaitBodyProfile.formatHeightWithImperial(customCm, units: unitPref))
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundColor(AppTheme.Colors.teal)
                                     .monospacedDigit()
@@ -2589,7 +2658,7 @@ struct GaitBodyProfileSheet: View {
                             Text("Active Height")
                                 .foregroundColor(.secondary)
                             Spacer()
-                            Text(ResolvedGaitBodyProfile.formatHeightWithImperial(resolved.heightCm))
+                            Text(ResolvedGaitBodyProfile.formatHeightWithImperial(resolved.heightCm, units: unitPref))
                                 .fontWeight(.medium)
                                 .monospacedDigit()
                             if detected.heightCm == nil {
@@ -2626,7 +2695,7 @@ struct GaitBodyProfileSheet: View {
                                 Text("Custom Weight")
                                     .font(.subheadline)
                                 Spacer()
-                                Text(ResolvedGaitBodyProfile.formatWeightWithImperial(customKg))
+                                Text(ResolvedGaitBodyProfile.formatWeightWithImperial(customKg, units: unitPref))
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundColor(AppTheme.Colors.teal)
                                     .monospacedDigit()
@@ -2647,7 +2716,7 @@ struct GaitBodyProfileSheet: View {
                                 .foregroundColor(.secondary)
                             Spacer()
                             if let weightKg = resolved.weightKg {
-                                Text(ResolvedGaitBodyProfile.formatWeightWithImperial(weightKg))
+                                Text(ResolvedGaitBodyProfile.formatWeightWithImperial(weightKg, units: unitPref))
                                     .fontWeight(.medium)
                                     .monospacedDigit()
                             } else {
@@ -2688,8 +2757,8 @@ struct GaitBodyProfileSheet: View {
     private var healthDetectionFooter: String {
         var parts: [String] = []
         if let sex = detected.sex { parts.append(sex.title) }
-        if let h = detected.heightCm { parts.append("\(Int(h.rounded())) cm") }
-        if let w = detected.weightKg { parts.append(ResolvedGaitBodyProfile.formatCompactWeight(w)) }
+        if let h = detected.heightCm { parts.append(unitPref.formatHeight(cm: h)) }
+        if let w = detected.weightKg { parts.append(ResolvedGaitBodyProfile.formatCompactWeight(w, units: unitPref)) }
         if let b = detected.inferredBuild { parts.append("\(b.title) build") }
         if parts.isEmpty {
             return "No biological sex, height, or weight found in Apple Health yet — using defaults until set or overridden."

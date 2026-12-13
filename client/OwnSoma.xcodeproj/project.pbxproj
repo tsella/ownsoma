@@ -45,6 +45,12 @@
 		E7946C1DB9AB0B761B42E003 /* DexaBodyCompositionCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C75D75B020EABE31D3E003 /* DexaBodyCompositionCardView.swift */; };
 		E7946C1DB9AB0B761B42E004 /* BiomarkerTrackerCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C75D75B020EABE31D3E004 /* BiomarkerTrackerCardView.swift */; };
 		E7946C1DB9AB0B761B42E005 /* NutritionCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C75D75B020EABE31D3E005 /* NutritionCardView.swift */; };
+		E7946C1DB9AB0B761B42E010 /* DesignTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C75D75B020EABE31D3E010 /* DesignTokens.swift */; };
+		E7946C1DB9AB0B761B42E011 /* MeasurementUnits.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C75D75B020EABE31D3E011 /* MeasurementUnits.swift */; };
+		E7946C1DB9AB0B761B42E012 /* SleepScoreCalculator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C75D75B020EABE31D3E012 /* SleepScoreCalculator.swift */; };
+		E7946C1DB9AB0B761B42E013 /* DateFormatters.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C75D75B020EABE31D3E013 /* DateFormatters.swift */; };
+		E7946C1DB9AB0B761B42E014 /* BodyProfileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C75D75B020EABE31D3E014 /* BodyProfileStore.swift */; };
+		E7946C1DB9AB0B761B42E015 /* AnatomicalSilhouetteCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C75D75B020EABE31D3E015 /* AnatomicalSilhouetteCanvas.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -98,6 +104,12 @@
 		E7C75D75B020EABE31D3E003 /* DexaBodyCompositionCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DexaBodyCompositionCardView.swift; sourceTree = "<group>"; };
 		E7C75D75B020EABE31D3E004 /* BiomarkerTrackerCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BiomarkerTrackerCardView.swift; sourceTree = "<group>"; };
 		E7C75D75B020EABE31D3E005 /* NutritionCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NutritionCardView.swift; sourceTree = "<group>"; };
+		E7C75D75B020EABE31D3E010 /* DesignTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignTokens.swift; sourceTree = "<group>"; };
+		E7C75D75B020EABE31D3E011 /* MeasurementUnits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeasurementUnits.swift; sourceTree = "<group>"; };
+		E7C75D75B020EABE31D3E012 /* SleepScoreCalculator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SleepScoreCalculator.swift; sourceTree = "<group>"; };
+		E7C75D75B020EABE31D3E013 /* DateFormatters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DateFormatters.swift; sourceTree = "<group>"; };
+		E7C75D75B020EABE31D3E014 /* BodyProfileStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BodyProfileStore.swift; sourceTree = "<group>"; };
+		E7C75D75B020EABE31D3E015 /* AnatomicalSilhouetteCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnatomicalSilhouetteCanvas.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -122,6 +134,7 @@
 				41C75D75B020EABE31D365B2 /* CardioFitnessCardView.swift */,
 				41C75D75B020EABE31D365B4 /* OvernightVitalsCardView.swift */,
 				41C75D75B020EABE31D365B6 /* GaitBiomechanicsCardView.swift */,
+				E7C75D75B020EABE31D3E015 /* AnatomicalSilhouetteCanvas.swift */,
 				41C75D75B020EABE31D365BA /* PeriodComparisonControls.swift */,
 				41C75D75B020EABE31D365BC /* DashboardCardPickerView.swift */,
 				E7C75D75B020EABE31D3E005 /* NutritionCardView.swift */,
@@ -138,6 +151,7 @@
 			isa = PBXGroup;
 			children = (
 				41C75D75B020EABE31D365A8 /* AppTheme.swift */,
+				E7C75D75B020EABE31D3E010 /* DesignTokens.swift */,
 			);
 			path = Theme;
 			sourceTree = "<group>";
@@ -172,6 +186,7 @@
 				A1B2C3D40000000000000012 /* ServerTrustStore.swift */,
 				B5A65ED0883FB0D15D811CB1 /* SyncEngine.swift */,
 				E7C75D75B020EABE31D3E002 /* ExtensionStore.swift */,
+				E7C75D75B020EABE31D3E014 /* BodyProfileStore.swift */,
 			);
 			path = Managers;
 			sourceTree = "<group>";
@@ -182,6 +197,9 @@
 				43AA60B52B0FE33DA4F10BEE /* HealthDataPayload.swift */,
 				E7C75D75B020EABE31D3E001 /* ExtensionModels.swift */,
 				41C75D75B020EABE31D365B8 /* TimePeriodComparison.swift */,
+				E7C75D75B020EABE31D3E011 /* MeasurementUnits.swift */,
+				E7C75D75B020EABE31D3E012 /* SleepScoreCalculator.swift */,
+				E7C75D75B020EABE31D3E013 /* DateFormatters.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -312,6 +330,12 @@
 				27946C1DB9AB0B761B422017 /* PeriodComparisonControls.swift in Sources */,
 				27946C1DB9AB0B761B422019 /* DashboardCardPickerView.swift in Sources */,
 				E7946C1DB9AB0B761B42E005 /* NutritionCardView.swift in Sources */,
+				E7946C1DB9AB0B761B42E010 /* DesignTokens.swift in Sources */,
+				E7946C1DB9AB0B761B42E011 /* MeasurementUnits.swift in Sources */,
+				E7946C1DB9AB0B761B42E012 /* SleepScoreCalculator.swift in Sources */,
+				E7946C1DB9AB0B761B42E013 /* DateFormatters.swift in Sources */,
+				E7946C1DB9AB0B761B42E014 /* BodyProfileStore.swift in Sources */,
+				E7946C1DB9AB0B761B42E015 /* AnatomicalSilhouetteCanvas.swift in Sources */,
 				E7946C1DB9AB0B761B42E004 /* BiomarkerTrackerCardView.swift in Sources */,
 				E7946C1DB9AB0B761B42E003 /* DexaBodyCompositionCardView.swift in Sources */,
 				E7946C1DB9AB0B761B42E002 /* ExtensionStore.swift in Sources */,

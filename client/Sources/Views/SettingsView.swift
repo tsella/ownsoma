@@ -5,15 +5,14 @@ struct SettingsView: View {
     @AppStorage(DashboardCardPreferences.modeStorageKey) private var deckModeRaw = DashboardDeckMode.all.rawValue
     @AppStorage(DashboardCardPreferences.selectedStorageKey) private var selectedCardsRaw = DashboardCardPreferences.defaultSelectedRaw
     @AppStorage(DashboardCardPreferences.orderStorageKey) private var cardOrderRaw = DashboardCardPreferences.defaultOrderRaw
-    @AppStorage(GaitProfileOverrides.formStorageKey) private var gaitFormRaw = "auto"
-    @AppStorage(GaitProfileOverrides.buildStorageKey) private var gaitBuildRaw = "auto"
-    @AppStorage(GaitProfileOverrides.heightStorageKey) private var gaitHeightRaw: Double = 0
-    @AppStorage(GaitProfileOverrides.weightStorageKey) private var gaitWeightRaw: Double = 0
+    @MeasurementUnitsSetting private var unitPref
+    @ObservedObject private var bodyProfileStore = BodyProfileStore.shared
     @EnvironmentObject private var serverDiscoveryManager: ServerDiscoveryManager
     @EnvironmentObject private var healthQueryManager: HealthQueryManager
     @EnvironmentObject private var syncEngine: SyncEngine
     @EnvironmentObject private var extensionStore: ExtensionStore
-    
+    @EnvironmentObject private var designSystem: DesignSystemStore
+
     @State private var apiKey: String = ServerResolver.loadApiKey()
     @State private var draftCustomServerURL: String = ""
     @State private var apiKeySaveError: String?
@@ -30,11 +29,80 @@ struct SettingsView: View {
     @State private var testConnectionTask: Task<Void, Never>?
     @State private var testConnectionGuard = FetchGenerationGuard()
     @State private var pinResetTrigger = 0
-    
+
     @State private var approvedServers: [String] = ServerResolver.approvedServers()
-    
+
     var body: some View {
         Form {
+            Section(
+                header: Text("Appearance"),
+                footer: Text("Choose your visual theme. Changes apply live across the app.")
+            ) {
+                ForEach(OwnSomaDesign.allCases) { design in
+                    let isSelected = designSystem.activeDesign == design
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            designSystem.select(design)
+                        }
+                    } label: {
+                        HStack(alignment: .center, spacing: 12) {
+                            designSwatchBadge(for: design)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(design.displayName)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(AppTheme.Colors.inkPrimary)
+
+                                    HStack(spacing: 4) {
+                                        ForEach(Array(design.previewSwatches.enumerated()), id: \.offset) { _, swatch in
+                                            Circle()
+                                                .fill(swatch)
+                                                .frame(width: 8, height: 8)
+                                        }
+                                    }
+                                }
+
+                                Text(design.subtitle)
+                                    .font(.caption)
+                                    .foregroundColor(AppTheme.Colors.inkSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundColor(AppTheme.Colors.tealText)
+                            } else {
+                                Image(systemName: "circle")
+                                    .font(.body)
+                                    .foregroundColor(AppTheme.Colors.inkSecondary.opacity(0.35))
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(design.displayName)\(isSelected ? ", selected" : "")")
+                }
+            }
+            .listRowBackground(AppTheme.Colors.cardSurface)
+
+            Section(
+                header: Text("Units"),
+                footer: Text(measurementUnitsFooterText)
+            ) {
+                Picker("Measurement Units", selection: $unitPref) {
+                    ForEach(MeasurementUnitPreference.allCases) { unit in
+                        Text(unit.displayName).tag(unit)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+            .listRowBackground(AppTheme.Colors.cardSurface)
+
             Section(header: Text("Authentication"), footer: Text("The API key shared with your local server (stored in Keychain).")) {
                 HStack {
                     if isRevealingApiKey {
@@ -50,12 +118,12 @@ struct SettingsView: View {
                     }
                     Button(action: { isRevealingApiKey.toggle() }) {
                         Image(systemName: isRevealingApiKey ? "eye.slash" : "eye")
-                            .foregroundColor(.secondary)
+                            .foregroundColor(AppTheme.Colors.inkSecondary)
                     }
                     .buttonStyle(.borderless)
                     Button(action: { isShowingQRScanner = true }) {
                         Image(systemName: "qrcode.viewfinder")
-                            .foregroundColor(.blue)
+                            .foregroundColor(AppTheme.Colors.tealText)
                     }
                     .buttonStyle(.borderless)
                 }
@@ -63,7 +131,7 @@ struct SettingsView: View {
                 if let apiKeySaveError {
                     Label(apiKeySaveError, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundColor(.red)
+                        .foregroundColor(AppTheme.Colors.coralText)
                 }
 
                 if let resolvedURL = ServerResolver.resolve(
@@ -75,6 +143,7 @@ struct SettingsView: View {
                     }) {
                         HStack {
                             Text("Test Connection")
+                                .foregroundColor(AppTheme.Colors.tealText)
                             Spacer()
                             if isTestingConnection {
                                 ProgressView()
@@ -90,18 +159,20 @@ struct SettingsView: View {
                         systemImage: connectionStatusSuccess ? "checkmark.circle.fill" : "xmark.octagon.fill"
                     )
                     .font(.caption)
-                    .foregroundColor(connectionStatusSuccess ? .green : .red)
+                    .foregroundColor(connectionStatusSuccess ? AppTheme.Colors.tealText : AppTheme.Colors.coralText)
                 }
             }
-            
+            .listRowBackground(AppTheme.Colors.cardSurface)
+
             Section(header: Text("Approved Servers"), footer: Text("Automatically sync when discovering these Bonjour servers.")) {
                 if approvedServers.isEmpty {
                     Text("No servers approved yet.")
-                        .foregroundColor(.secondary)
+                        .foregroundColor(AppTheme.Colors.inkSecondary)
                         .italic()
                 } else {
                     ForEach(approvedServers, id: \.self) { server in
                         Text(server)
+                            .foregroundColor(AppTheme.Colors.inkPrimary)
                     }
                     .onDelete { indexSet in
                         // Drop the pinned certificate too, so re-approving a server with a
@@ -123,7 +194,8 @@ struct SettingsView: View {
                     }
                 }
             }
-            
+            .listRowBackground(AppTheme.Colors.cardSurface)
+
             Section(header: Text("Server Override"), footer: Text("Enter an https:// URL and tap Apply Override, or leave blank to use automatic mDNS discovery (_datadonor._tcp).")) {
                 TextField("https://192.168.1.5:8443", text: $draftCustomServerURL)
                     .keyboardType(.URL)
@@ -138,13 +210,14 @@ struct SettingsView: View {
                         "Invalid URL. Use https:// (cleartext http:// is blocked), e.g. https://192.168.1.5:8443",
                         systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundColor(.orange)
+                        .foregroundColor(AppTheme.Colors.ochreText)
                 }
 
                 if hasPendingOverrideChange {
                     Button("Apply Override") {
                         applyCustomOverride()
                     }
+                    .foregroundColor(AppTheme.Colors.tealText)
                     .disabled(ServerResolver.overrideIsInvalid(draftCustomServerURL))
                 }
 
@@ -164,33 +237,35 @@ struct SettingsView: View {
                         connectionStatusMessage = "Cleared pinned certificate for \(overrideHost). Test Connection to trust its new certificate."
                         connectionStatusSuccess = true
                     }
+                    .foregroundColor(AppTheme.Colors.tealText)
                 }
 
                 if customServerURL.isEmpty {
                     HStack {
                         Text("Active:")
-                            .foregroundColor(.secondary)
+                            .foregroundColor(AppTheme.Colors.inkSecondary)
                         Spacer()
                         if let active = serverDiscoveryManager.activeServerURL {
                             Text(active.absoluteString)
-                                .foregroundColor(.green)
+                                .foregroundColor(AppTheme.Colors.tealText)
                         } else {
                             Text("Searching...")
-                                .foregroundColor(.orange)
+                                .foregroundColor(AppTheme.Colors.ochreText)
                         }
                     }
                 } else {
                     HStack {
                         Text("Committed Override:")
-                            .foregroundColor(.secondary)
+                            .foregroundColor(AppTheme.Colors.inkSecondary)
                         Spacer()
                         Text(customServerURL)
                             .font(.caption)
-                            .foregroundColor(.green)
+                            .foregroundColor(AppTheme.Colors.tealText)
                             .lineLimit(1)
                     }
                 }
             }
+            .listRowBackground(AppTheme.Colors.cardSurface)
 
             Section(
                 header: Text("Dashboard Cards"),
@@ -202,32 +277,33 @@ struct SettingsView: View {
                 } label: {
                     HStack {
                         Label("Visible Cards & Order", systemImage: "rectangle.stack.fill")
-                            .foregroundColor(.primary)
+                            .foregroundColor(AppTheme.Colors.inkPrimary)
                         Spacer()
                         Text(prefs.mode == .all ? "All Cards" : "\(prefs.selectedCount) of \(prefs.totalCount)")
-                            .foregroundColor(.secondary)
+                            .foregroundColor(AppTheme.Colors.inkSecondary)
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))
-                            .foregroundColor(.secondary.opacity(0.6))
+                            .foregroundColor(AppTheme.Colors.inkSecondary.opacity(0.6))
                     }
                 }
 
-                let gaitOv = gaitOverridesBinding.wrappedValue
+                let gaitOv = bodyProfileStore.overrides
                 Button {
                     isShowingGaitProfile = true
                 } label: {
                     HStack {
                         Label("Gait Body Stencil", systemImage: "figure.walk")
-                            .foregroundColor(.primary)
+                            .foregroundColor(AppTheme.Colors.inkPrimary)
                         Spacer()
                         Text(gaitOv.hasAnyOverride ? "Custom" : "Auto (Health)")
-                            .foregroundColor(.secondary)
+                            .foregroundColor(AppTheme.Colors.inkSecondary)
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))
-                            .foregroundColor(.secondary.opacity(0.6))
+                            .foregroundColor(AppTheme.Colors.inkSecondary.opacity(0.6))
                     }
                 }
             }
+            .listRowBackground(AppTheme.Colors.cardSurface)
 
             Section(
                 header: Text("Sync State"),
@@ -240,20 +316,25 @@ struct SettingsView: View {
                 }
                 .disabled(healthQueryManager.isSyncing)
             }
-            
+            .listRowBackground(AppTheme.Colors.cardSurface)
+
             Section(header: Text("Debugging")) {
                 NavigationLink("View Logs", destination: LogViewer())
             }
+            .listRowBackground(AppTheme.Colors.cardSurface)
 
             Section(header: Text("About")) {
                 HStack {
                     Text("Version")
+                        .foregroundColor(AppTheme.Colors.inkPrimary)
                     Spacer()
                     Text(Self.appVersionDescription)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(AppTheme.Colors.inkSecondary)
                 }
             }
+            .listRowBackground(AppTheme.Colors.cardSurface)
         }
+        .themedFormSheet(ignoresSafeArea: true)
         .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -311,29 +392,46 @@ struct SettingsView: View {
             GaitBodyProfileSheet(
                 detected: effectiveDetected,
                 summaryPreview: cachedGait,
-                overrides: gaitOverridesBinding
+                overrides: bodyProfileStore.overridesBinding
             )
             .presentationDetents([.medium, .large])
         }
     }
 
-    private var gaitOverridesBinding: Binding<GaitProfileOverrides> {
-        Binding(
-            get: {
-                GaitProfileOverrides(
-                    formRaw: gaitFormRaw,
-                    buildRaw: gaitBuildRaw,
-                    heightCmRaw: gaitHeightRaw,
-                    weightKgRaw: gaitWeightRaw
+    private func designSwatchBadge(for design: OwnSomaDesign) -> some View {
+        let iconName: String
+        switch design {
+        case .warmArchival: iconName = "sun.horizon.fill"
+        case .botanicalJournal: iconName = "leaf.fill"
+        case .archivalTerminal: iconName = "terminal.fill"
+        }
+        let primarySwatch = design.previewSwatches.first ?? AppTheme.Colors.teal
+        let cornerRadius: CGFloat = design == .archivalTerminal ? 4 : 9
+
+        return ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(primarySwatch.opacity(0.16))
+                .frame(width: 34, height: 34)
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(primarySwatch.opacity(0.45), lineWidth: 1)
                 )
-            },
-            set: { updated in
-                gaitFormRaw = updated.formRawValue
-                gaitBuildRaw = updated.buildRawValue
-                gaitHeightRaw = updated.heightRawValue
-                gaitWeightRaw = updated.weightRawValue
-            }
-        )
+            Image(systemName: iconName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(primarySwatch)
+        }
+    }
+
+    private var measurementUnitsFooterText: String {
+        switch unitPref {
+        case .auto:
+            let detected = unitPref.resolvedIsImperial ? "US / Imperial" : "Metric"
+            return "Matches your iPhone region (currently \(detected)). Clinical lab units stay unchanged."
+        case .imperial:
+            return "Displays weight in lb, temperature deltas in °F, speed in mph, and stride in in. Clinical lab units stay unchanged."
+        case .metric:
+            return "Displays weight in kg, temperature deltas in °C, speed in m/s, and stride in cm. Clinical lab units stay unchanged."
+        }
     }
 
     private var cardPreferencesBinding: Binding<DashboardCardPreferences> {
@@ -458,4 +556,3 @@ struct SettingsView: View {
         }
     }
 }
-

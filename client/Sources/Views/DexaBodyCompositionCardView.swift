@@ -46,29 +46,18 @@ struct DexaBodyCompositionCardView: View {
             isCollapsed: $isCollapsed,
             accessibilityTitle: "DXA Body Composition",
             headerLeading: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "figure.stand")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(AppTheme.Colors.teal)
-                        Text("DXA Body Composition")
-                            .font(.headline.weight(.semibold))
-                    }
-                    if let latest = summary.latest {
-                        Text("Scan \(latest.scanDate) · \(latest.machineModel ?? "DXA")")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
+                DesignCardHeader(
+                    title: "DXA Body Composition",
+                    subtitle: summary.latest.map { "Scan \($0.scanDate) · \($0.machineModel ?? "DXA")" }
+                )
             },
             headerTrailing: {
                 if let pct = summary.deltas?.pctLossFromFat {
-                    Text("\(Int(pct.rounded()))% fat loss")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundColor(pct >= 75 ? AppTheme.Colors.emerald : AppTheme.Colors.ochre)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill((pct >= 75 ? AppTheme.Colors.emerald : AppTheme.Colors.ochre).opacity(0.14)))
+                    DesignHeaderBadge(
+                        text: "\(Int(pct.rounded()))% fat loss",
+                        tint: pct >= 75 ? AppTheme.Colors.emerald : AppTheme.Colors.ochre,
+                        alwaysPill: true
+                    )
                 }
             }
         ) {

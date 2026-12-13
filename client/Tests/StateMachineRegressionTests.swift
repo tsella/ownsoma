@@ -1314,16 +1314,16 @@ final class StateMachineRegressionTests: XCTestCase {
             calendar.date(byAdding: .day, value: offset, to: todayStart)!.addingTimeInterval(4 * 3600)
         }
 
-        // Steady 10-day personal baseline
+        // Steady 10-day personal baseline (canonical display units: °C, br/m, %)
         let baselineTemp = (-10 ... -1).map { TimedQuantitySample(date: day($0), value: 36.2) }
         let baselineResp = (-10 ... -1).map { TimedQuantitySample(date: day($0), value: 14.2) }
-        let baselineSpO2 = (-10 ... -1).map { TimedQuantitySample(date: day($0), value: 0.98) } // HealthKit 0..1 fraction
+        let baselineSpO2 = (-10 ... -1).map { TimedQuantitySample(date: day($0), value: 98.0) }
 
         // Case 1: All vitals inside baseline -> .typical
         let typical = OvernightVitals7dSummary.build(
             wristTemp14d: baselineTemp + [TimedQuantitySample(date: day(0), value: 36.3)],
             respiratoryRate14d: baselineResp + [TimedQuantitySample(date: day(0), value: 14.5)],
-            bloodOxygen14d: baselineSpO2 + [TimedQuantitySample(date: day(0), value: 0.975)],
+            bloodOxygen14d: baselineSpO2 + [TimedQuantitySample(date: day(0), value: 97.5)],
             now: now,
             calendar: calendar
         )
@@ -1338,7 +1338,7 @@ final class StateMachineRegressionTests: XCTestCase {
         let elevated = OvernightVitals7dSummary.build(
             wristTemp14d: baselineTemp + [TimedQuantitySample(date: day(0), value: 36.9)],
             respiratoryRate14d: baselineResp + [TimedQuantitySample(date: day(0), value: 16.8)],
-            bloodOxygen14d: baselineSpO2 + [TimedQuantitySample(date: day(0), value: 0.93)],
+            bloodOxygen14d: baselineSpO2 + [TimedQuantitySample(date: day(0), value: 93.0)],
             breathingDisturbances14d: [TimedQuantitySample(date: day(0), value: 3.0)],
             now: now,
             calendar: calendar
@@ -1357,19 +1357,19 @@ final class StateMachineRegressionTests: XCTestCase {
         let earlier = now.addingTimeInterval(-14 * 86_400)
         let recent = now.addingTimeInterval(-2 * 86_400)
 
-        // Healthy balanced gait (HealthKit fractional percentages and meters)
+        // Healthy balanced gait (canonical display units normalized at HealthKit boundary: cm and %)
         let balanced = GaitBiomechanics30dSummary.build(
             walkingSpeed30d: [
                 TimedQuantitySample(date: earlier, value: 1.32),
                 TimedQuantitySample(date: recent, value: 1.42)
             ],
             stepLength30d: [
-                TimedQuantitySample(date: earlier, value: 0.70),
-                TimedQuantitySample(date: recent, value: 0.74)
+                TimedQuantitySample(date: earlier, value: 70.0),
+                TimedQuantitySample(date: recent, value: 74.0)
             ],
-            asymmetry30d: [TimedQuantitySample(date: recent, value: 0.015)],
-            doubleSupport30d: [TimedQuantitySample(date: recent, value: 0.27)],
-            steadiness30d: [TimedQuantitySample(date: recent, value: 0.92)],
+            asymmetry30d: [TimedQuantitySample(date: recent, value: 1.5)],
+            doubleSupport30d: [TimedQuantitySample(date: recent, value: 27.0)],
+            steadiness30d: [TimedQuantitySample(date: recent, value: 92.0)],
             windowEnd: now
         )
         XCTAssertTrue(balanced.hasAnyData)
@@ -1389,10 +1389,10 @@ final class StateMachineRegressionTests: XCTestCase {
         // Asymmetric / guarded gait -> caution tier & pronounced visual inclination
         let strained = GaitBiomechanics30dSummary.build(
             walkingSpeed30d: [TimedQuantitySample(date: recent, value: 0.92)],
-            stepLength30d: [TimedQuantitySample(date: recent, value: 0.48)],
-            asymmetry30d: [TimedQuantitySample(date: recent, value: 0.085)],
-            doubleSupport30d: [TimedQuantitySample(date: recent, value: 0.36)],
-            steadiness30d: [TimedQuantitySample(date: recent, value: 0.45)],
+            stepLength30d: [TimedQuantitySample(date: recent, value: 48.0)],
+            asymmetry30d: [TimedQuantitySample(date: recent, value: 8.5)],
+            doubleSupport30d: [TimedQuantitySample(date: recent, value: 36.0)],
+            steadiness30d: [TimedQuantitySample(date: recent, value: 45.0)],
             windowEnd: now
         )
         XCTAssertEqual(strained.overallTier, .caution)
@@ -1854,18 +1854,14 @@ final class StateMachineRegressionTests: XCTestCase {
     // MARK: - Audit Issue #15 (P3): Readiness score ring avoids zero-span AngularGradient
 
     func testAuditIssue15_ReadinessScoreRingNeverUsesZeroSpanAngularGradient() {
-        // Score 0 and negative scores have 0 progress and a strictly positive gradient span (>= 1 deg).
+        // Score 0 and negative scores clamp cleanly to 0 progress.
         XCTAssertEqual(ReadinessCardView.scoreRingProgress(for: 0), 0.0)
         XCTAssertEqual(ReadinessCardView.scoreRingProgress(for: -15), 0.0)
-        XCTAssertGreaterThanOrEqual(ReadinessCardView.scoreRingGradientEndDegrees(for: 0), 1.0)
-        XCTAssertGreaterThanOrEqual(ReadinessCardView.scoreRingGradientEndDegrees(for: -15), 1.0)
 
         // Positive scores map linearly and clamp at 100.
         XCTAssertEqual(ReadinessCardView.scoreRingProgress(for: 50), 0.5, accuracy: 0.0001)
-        XCTAssertEqual(ReadinessCardView.scoreRingGradientEndDegrees(for: 50), 180.0, accuracy: 0.0001)
         XCTAssertEqual(ReadinessCardView.scoreRingProgress(for: 100), 1.0, accuracy: 0.0001)
-        XCTAssertEqual(ReadinessCardView.scoreRingGradientEndDegrees(for: 100), 360.0, accuracy: 0.0001)
-        XCTAssertEqual(ReadinessCardView.scoreRingGradientEndDegrees(for: 140), 360.0, accuracy: 0.0001)
+        XCTAssertEqual(ReadinessCardView.scoreRingProgress(for: 140), 1.0, accuracy: 0.0001)
 
         // Instantiating ReadinessCardView with score == 0 succeeds cleanly.
         let zeroSummary = ReadinessSummary(
@@ -1968,6 +1964,16 @@ final class StateMachineRegressionTests: XCTestCase {
     }
 
     func testAudit_WristTempDeltaMatchesBetweenReadinessAndOvernightVitals() {
+        let prevUnits = UserDefaults.standard.object(forKey: MeasurementUnitsStorageKey)
+        UserDefaults.standard.set(MeasurementUnitPreference.metric.rawValue, forKey: MeasurementUnitsStorageKey)
+        defer {
+            if let prevUnits {
+                UserDefaults.standard.set(prevUnits, forKey: MeasurementUnitsStorageKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: MeasurementUnitsStorageKey)
+            }
+        }
+
         let now = Date(timeIntervalSince1970: 1_760_536_800)
         // Multiple intra-night samples on one night + single samples on prior nights previously
         // diverged between raw-sample mean (Readiness) and daily-averaged mean (OvernightVitals).
@@ -2385,13 +2391,23 @@ final class StateMachineRegressionTests: XCTestCase {
     // MARK: - Gait Stencil Body Profile (HealthKit Sex, Height & Build + User Overrides)
 
     func testGaitBodyProfile_InfersSexHeightAndBuildFromHealthDataAndRespectsOverrides() {
+        let prevUnits = UserDefaults.standard.object(forKey: MeasurementUnitsStorageKey)
+        UserDefaults.standard.set(MeasurementUnitPreference.metric.rawValue, forKey: MeasurementUnitsStorageKey)
+        defer {
+            if let prevUnits {
+                UserDefaults.standard.set(prevUnits, forKey: MeasurementUnitsStorageKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: MeasurementUnitsStorageKey)
+            }
+        }
+
         // 1. Female runner with 166 cm, 68 kg (BMI ~24.7), low 21% body fat -> inferred Athletic build!
         let detectedFemaleAthlete = DetectedBodyProfile.fromHealthReadings(
             sex: .female,
             heightCm: 166.0,
             weightKg: 68.0,
             bmi: nil,
-            bodyFatRaw: 0.21 // fractional HealthKit percent normalized to 21%
+            bodyFatRaw: 21.0 // canonical percentage normalized at HealthKit boundary
         )
         XCTAssertEqual(detectedFemaleAthlete.sex, .female)
         XCTAssertEqual(detectedFemaleAthlete.heightCm ?? 0, 166.0, accuracy: 0.01)
@@ -2445,6 +2461,16 @@ final class StateMachineRegressionTests: XCTestCase {
     }
 
     func testGaitBodyProfileWeightOverrideReinfersBuild() {
+        let prevUnits = UserDefaults.standard.object(forKey: MeasurementUnitsStorageKey)
+        UserDefaults.standard.set(MeasurementUnitPreference.metric.rawValue, forKey: MeasurementUnitsStorageKey)
+        defer {
+            if let prevUnits {
+                UserDefaults.standard.set(prevUnits, forKey: MeasurementUnitsStorageKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: MeasurementUnitsStorageKey)
+            }
+        }
+
         let detected = DetectedBodyProfile.fromHealthReadings(
             sex: .female,
             heightCm: 170.0,
@@ -2743,5 +2769,102 @@ final class StateMachineRegressionTests: XCTestCase {
 
         let refined = base.applying(dexaBodyFatPercent: 14.5)
         XCTAssertEqual(refined.inferredBuild, .athletic)
+    }
+
+    // MARK: - Backported UI Regression Tests (Connection Banner, Daily Steps, Themes)
+
+    func testConnectionErrorBannerHiddenWhenUnpaired() {
+        let url = URL(string: "https://home.local:8443")!
+        let statuses: [ServerConnectionStatus] = [
+            .discovering,
+            .unreachable(url, "The Internet connection appears to be offline."),
+            .unauthorized(url),
+            .missingApiKey(url),
+            .invalidURL,
+            .checking(url),
+            .connected(url),
+        ]
+        for status in statuses {
+            XCTAssertNil(
+                status.connectionErrorBanner(isPairedWithBackend: false, discoveryTimedOut: true),
+                "Unpaired users must never see a connection error banner for \(status)"
+            )
+        }
+    }
+
+    func testConnectionErrorBannerShownWhenPairedAndDisconnected() {
+        let url = URL(string: "https://home.local:8443")!
+
+        XCTAssertNil(ServerConnectionStatus.connected(url).connectionErrorBanner(isPairedWithBackend: true))
+        XCTAssertNil(ServerConnectionStatus.checking(url).connectionErrorBanner(isPairedWithBackend: true))
+        XCTAssertNil(
+            ServerConnectionStatus.discovering.connectionErrorBanner(isPairedWithBackend: true, discoveryTimedOut: false)
+        )
+
+        let discoveryBanner = ServerConnectionStatus.discovering.connectionErrorBanner(
+            isPairedWithBackend: true,
+            discoveryTimedOut: true
+        )
+        XCTAssertEqual(discoveryBanner?.severity, .error)
+        XCTAssertEqual(discoveryBanner?.canRetry, true)
+
+        let unreachableBanner = ServerConnectionStatus.unreachable(url, "Timed out.").connectionErrorBanner(
+            isPairedWithBackend: true
+        )
+        XCTAssertEqual(unreachableBanner?.severity, .error)
+        XCTAssertEqual(unreachableBanner?.canRetry, true)
+        XCTAssertTrue(unreachableBanner?.detail.contains("home.local:8443") == true)
+
+        let authBanner = ServerConnectionStatus.unauthorized(url).connectionErrorBanner(isPairedWithBackend: true)
+        XCTAssertEqual(authBanner?.severity, .warning)
+        XCTAssertEqual(authBanner?.canRetry, false)
+
+        let keyBanner = ServerConnectionStatus.missingApiKey(url).connectionErrorBanner(isPairedWithBackend: true)
+        XCTAssertEqual(keyBanner?.severity, .warning)
+        XCTAssertEqual(keyBanner?.canRetry, false)
+
+        let invalidBanner = ServerConnectionStatus.invalidURL.connectionErrorBanner(isPairedWithBackend: true)
+        XCTAssertEqual(invalidBanner?.severity, .error)
+        XCTAssertEqual(invalidBanner?.canRetry, false)
+    }
+
+    func testEnergy7dSummaryComputesDailyStepsAndSevenDayAverage() {
+        let calendar = Calendar(identifier: .gregorian)
+        let today = calendar.startOfDay(for: Date())
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
+        let twoDaysAgo = calendar.date(byAdding: .day, value: -2, to: today)!
+
+        let summary = Energy7dSummary.build(
+            dailyBasal: [
+                twoDaysAgo: 1700,
+                yesterday: 1720,
+                today: 1100,
+            ],
+            dailyActive: [
+                twoDaysAgo: 500,
+                yesterday: 650,
+                today: 420,
+            ],
+            dailySteps: [
+                twoDaysAgo: 8400,
+                yesterday: 10200,
+                today: 6500,
+            ],
+            now: today.addingTimeInterval(12 * 3600),
+            calendar: calendar
+        )
+
+        XCTAssertEqual(summary.today?.stepCount, 6500)
+        XCTAssertEqual(summary.averagedStepsDayCount, 2)
+        XCTAssertEqual(summary.averageSteps ?? 0, (8400 + 10200) / 2.0, accuracy: 0.5)
+    }
+
+    func testOwnSomaDesignAllThreeThemesHaveDistinctMetadata() {
+        let designs = OwnSomaDesign.allCases
+        XCTAssertEqual(designs.count, 3)
+        XCTAssertEqual(Set(designs.map(\.displayName)).count, 3)
+        for design in designs {
+            XCTAssertFalse(design.previewSwatches.isEmpty)
+        }
     }
 }

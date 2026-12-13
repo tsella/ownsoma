@@ -257,4 +257,10 @@ final class DataDonorLogger: @unchecked Sendable {
             }
         }
     }
+
+    /// Returns a privacy-safe `domain#code` tag without embedding raw URLs, hostnames, or error messages.
+    static func sanitizedErrorTag(_ error: Error) -> String {
+        let ns = error as NSError
+        return "\(ns.domain)#\(ns.code)"
+    }
 }

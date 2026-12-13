@@ -65,6 +65,26 @@ enum CardioMetricKind: String, CaseIterable, Identifiable, Equatable, Sendable, 
         }
     }
 
+    /// Minimum delta magnitude considered meaningful before coloring as improved/declined.
+    var deltaThreshold: Double {
+        switch self {
+        case .vo2Max: return 0.05
+        case .heartRateRecovery, .walkingHeartRate: return 0.5
+        }
+    }
+
+    /// Canonical trend color for `delta`, applying `deltaThreshold` and `higherIsBetter`
+    /// identically across period comparison badges and metric selector tiles.
+    func deltaColor(for delta: Double) -> Color {
+        guard delta.isFinite else { return .secondary }
+        let threshold = deltaThreshold
+        let improved = higherIsBetter ? (delta > threshold) : (delta < -threshold)
+        let declined = higherIsBetter ? (delta < -threshold) : (delta > threshold)
+        if improved { return AppTheme.Colors.emerald }
+        if declined { return AppTheme.Colors.coral }
+        return .secondary
+    }
+
     func formatValue(_ value: Double) -> String {
         switch self {
         case .vo2Max:
@@ -257,36 +277,26 @@ struct CardioFitnessCardView: View {
     var healthStore: HKHealthStore? = nil
 
     @AppStorage("cardCollapsed_cardioFitness") private var isCollapsed = false
+    @ObservedObject private var designSystem = DesignSystemStore.shared
     @State private var selectedMetric: CardioMetricKind?
-    @State private var scale: ChartTimeScale = .month
-    @State private var periodOffset: Int = 0
-    @State private var comparisonMode: PeriodComparisonMode = .off
-    @State private var explorerSummary: ComparisonMetricSummary?
-    @State private var isExplorerLoading = false
+    @State private var explorer = PeriodExplorerState<ComparisonMetricSummary>(scale: .month)
     @State private var selectedBucketPoint: TimeSeriesBucketPoint?
 
     private var isDefaultWindow: Bool {
-        scale == .month && periodOffset == 0 && comparisonMode == .off
-    }
-
-    private var resolvedWindow: ResolvedPeriodWindow {
-        ResolvedPeriodWindow.resolve(
-            scale: scale,
-            periodOffset: periodOffset,
-            comparison: comparisonMode
-        )
+        explorer.isDefaultWindow(scale: .month)
     }
 
     private var activeComparisonSummary: ComparisonMetricSummary? {
         if isDefaultWindow {
             guard let series = summary?.series(for: activeMetric) else { return nil }
+            let fallback = explorer.resolvedWindow
             let win = ResolvedPeriodWindow(
                 scale: .month,
                 periodOffset: 0,
                 comparisonMode: .off,
-                primaryStart: summary?.windowStart ?? resolvedWindow.primaryStart,
-                primaryEnd: summary?.windowEnd ?? resolvedWindow.primaryEnd,
-                primaryQueryEnd: summary?.windowEnd ?? resolvedWindow.primaryQueryEnd,
+                primaryStart: summary?.windowStart ?? fallback.primaryStart,
+                primaryEnd: summary?.windowEnd ?? fallback.primaryEnd,
+                primaryQueryEnd: summary?.windowEnd ?? fallback.primaryQueryEnd,
                 primaryLabel: "Last 30 Days",
                 primaryShortLabel: "30d",
                 comparisonStart: nil,
@@ -296,51 +306,33 @@ struct CardioFitnessCardView: View {
             )
             return ComparisonMetricSummary.fromCachedCardioSeries(series, window: win)
         }
-        return explorerSummary
+        return explorer.summary
     }
 
     private var queryTaskKey: String {
-        "\(activeMetric.rawValue)|\(scale.rawValue)|\(periodOffset)|\(comparisonMode.rawValue)|\(isAuthorized)"
+        explorer.taskKey(authorized: isAuthorized, extra: activeMetric.rawValue)
     }
 
     var body: some View {
         let metric = activeMetric
         let activeData = activeComparisonSummary
-        let window = activeData?.window ?? resolvedWindow
+        let window = activeData?.window ?? explorer.resolvedWindow
         let headerVal = selectedBucketPoint?.value
             ?? activeData?.primaryLatest
             ?? (isDefaultWindow ? summary?.series(for: metric).latest : activeData?.primaryAverage)
 
         CollapsibleCard(isCollapsed: $isCollapsed, accessibilityTitle: "Cardio Fitness") {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Image(systemName: "lungs.fill")
-                        .font(.subheadline)
-                        .foregroundColor(AppTheme.Colors.emerald)
-                    Text("Cardio Fitness")
-                        .font(.system(.headline, design: .rounded))
-                        .foregroundColor(.primary)
-                }
-
-                Text(subtitleText(metric: metric, data: activeData, window: window))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-            }
+            DesignCardHeader(
+                title: "Cardio Fitness",
+                subtitle: subtitleText(metric: metric, data: activeData, window: window)
+            )
         } headerTrailing: {
             if let value = headerVal {
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text(metric.formatValue(value))
-                        .font(.system(.title3, design: .rounded).weight(.bold))
-                        .foregroundColor(metric.tint)
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
-                    Text(metric.shortUnit)
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.top, 1)
+                DesignHeaderBadge(
+                    text: metric.formatValue(value),
+                    unit: metric.shortUnit,
+                    tint: metric.tint
+                )
                 .animation(AppTheme.Animations.readoutUpdate, value: value)
             }
         } content: {
@@ -357,9 +349,7 @@ struct CardioFitnessCardView: View {
                 }
 
                 PeriodComparisonBar(
-                    scale: $scale,
-                    periodOffset: $periodOffset,
-                    comparisonMode: $comparisonMode,
+                    state: $explorer,
                     window: window,
                     accent: metric.tint,
                     deltaBadgeText: deltaBadgeText(metric: metric, data: activeData, window: window),
@@ -378,11 +368,11 @@ struct CardioFitnessCardView: View {
                     .frame(height: 190)
 
                     HStack(spacing: 12) {
-                        legendChip(color: metric.tint, label: window.primaryShortLabel, isDashed: false)
+                        VitalsLegendChip(color: metric.tint, label: window.primaryShortLabel)
                         if window.hasComparison, let compShort = window.comparisonShortLabel {
-                            legendChip(color: AppTheme.Colors.slateTeal, label: compShort, isDashed: true)
+                            VitalsLegendChip(color: AppTheme.Colors.slateTeal, label: compShort, style: .dashed)
                         } else if let avg = activeData.primaryAverage {
-                            legendChip(color: AppTheme.Colors.slateTeal, label: "Avg \(metric.formatValue(avg))", isDashed: true)
+                            VitalsLegendChip(color: AppTheme.Colors.slateTeal, label: "Avg \(metric.formatValue(avg))", style: .dashed)
                         }
                         Spacer(minLength: 4)
                         Text(scrubFooterLabel(metric: metric, data: activeData, window: window))
@@ -392,45 +382,21 @@ struct CardioFitnessCardView: View {
                             .lineLimit(1)
                     }
                     .padding(.top, 2)
-                } else if isLoading || isExplorerLoading {
-                    HStack {
-                        Spacer()
-                        ProgressView()
-                            .padding(.vertical, 48)
-                        Spacer()
-                    }
+                } else if isLoading || explorer.isLoading {
+                    PeriodCardLoadingPlaceholder()
                 } else {
-                    Text("No \(metric.fullTitle) readings recorded in \(window.primaryLabel.lowercased()).")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 36)
+                    PeriodCardEmptyPlaceholder("No \(metric.fullTitle) readings recorded in \(window.primaryLabel.lowercased()).")
                 }
             }
         }
-        .onChange(of: queryTaskKey) {
-            selectedBucketPoint = nil
-        }
-        .task(id: queryTaskKey) {
-            guard isAuthorized, !isDefaultWindow,
-                  let vitalsStore, let healthStore else {
-                explorerSummary = nil
-                isExplorerLoading = false
-                return
-            }
-            isExplorerLoading = true
-            let win = resolvedWindow
-            let loaded = await vitalsStore.loadCardioComparison(
-                healthStore: healthStore,
-                metric: activeMetric,
-                window: win
-            )
-            guard !Task.isCancelled else { return }
-            withAnimation(AppTheme.Animations.chartUpdate) {
-                explorerSummary = loaded
-                isExplorerLoading = false
-            }
+        .periodExplorerTask(
+            id: queryTaskKey,
+            isEnabled: isAuthorized && !isDefaultWindow && vitalsStore != nil && healthStore != nil,
+            state: $explorer,
+            onResetSelection: { selectedBucketPoint = nil }
+        ) { win in
+            guard let vitalsStore, let healthStore else { return nil }
+            return await vitalsStore.loadCardioComparison(healthStore: healthStore, metric: activeMetric, window: win)
         }
     }
 
@@ -448,19 +414,11 @@ struct CardioFitnessCardView: View {
     ) -> String {
         guard let pt = selectedBucketPoint else { return "Hold & drag" }
         if window.hasComparison,
-           let comp = data.nearestComparison(to: pt.date, maxDistance: matchTolerance(for: window.scale)) {
+           let comp = data.nearestComparison(to: pt.date, maxDistance: MultiScaleComparisonLineChart.matchTolerance(for: window.scale)) {
             let compDate = MultiScaleComparisonLineChart.formatPointDate(comp.originalDate, scale: window.scale)
             return "\(compDate): \(metric.formatValue(comp.value)) \(metric.shortUnit)"
         }
         return "\(pt.sampleCount) reading\(pt.sampleCount == 1 ? "" : "s")"
-    }
-
-    private func matchTolerance(for scale: ChartTimeScale) -> TimeInterval {
-        switch scale {
-        case .day: return 90 * 60
-        case .week, .month: return 18 * 3600
-        case .year: return 20 * 86_400
-        }
     }
 
     private func deltaBadgeText(
@@ -477,12 +435,7 @@ struct CardioFitnessCardView: View {
 
     private func deltaBadgeColor(metric: CardioMetricKind, data: ComparisonMetricSummary?) -> Color {
         guard let delta = data?.delta else { return .secondary }
-        let threshold = metric == .vo2Max ? 0.05 : 0.5
-        let improved = metric.higherIsBetter ? (delta > threshold) : (delta < -threshold)
-        let declined = metric.higherIsBetter ? (delta < -threshold) : (delta > threshold)
-        if improved { return AppTheme.Colors.emerald }
-        if declined { return AppTheme.Colors.coral }
-        return .secondary
+        return metric.deltaColor(for: delta)
     }
 
     private func subtitleText(
@@ -493,7 +446,7 @@ struct CardioFitnessCardView: View {
         if let pt = selectedBucketPoint {
             let dStr = MultiScaleComparisonLineChart.formatPointDate(pt.originalDate, scale: window.scale)
             if window.hasComparison,
-               let comp = data?.nearestComparison(to: pt.date, maxDistance: matchTolerance(for: window.scale)) {
+               let comp = data?.nearestComparison(to: pt.date, maxDistance: MultiScaleComparisonLineChart.matchTolerance(for: window.scale)) {
                 return "\(dStr) · vs \(metric.formatValue(comp.value)) \(metric.shortUnit)"
             }
             return "\(dStr) · \(metric.fullTitle)"
@@ -512,7 +465,7 @@ struct CardioFitnessCardView: View {
 
     private func metricSelectorTile(kind: CardioMetricKind, isSelected: Bool) -> some View {
         let series = summary?.series(for: kind)
-        let activeOverride = (isSelected && !isDefaultWindow) ? explorerSummary : nil
+        let activeOverride = (isSelected && !isDefaultWindow) ? explorer.summary : nil
         let latestVal = activeOverride?.primaryLatest ?? activeOverride?.primaryAverage ?? series?.latest
         let valueText = latestVal.map { kind.formatValue($0) } ?? "—"
 
@@ -520,17 +473,9 @@ struct CardioFitnessCardView: View {
         let captionText: String
         let captionColor: Color
         if let delta = deltaSource {
-            let suffix = (isSelected && !isDefaultWindow) ? resolvedWindow.primaryShortLabel : "30d"
+            let suffix = (isSelected && !isDefaultWindow) ? explorer.resolvedWindow.primaryShortLabel : "30d"
             captionText = "\(kind.formatDelta(delta)) \(suffix)"
-            let improved = kind.higherIsBetter ? (delta > 0.05) : (delta < -0.5)
-            let declined = kind.higherIsBetter ? (delta < -0.05) : (delta > 0.5)
-            if improved {
-                captionColor = AppTheme.Colors.emerald
-            } else if declined {
-                captionColor = AppTheme.Colors.coral
-            } else {
-                captionColor = .secondary
-            }
+            captionColor = kind.deltaColor(for: delta)
         } else if latestVal != nil {
             captionText = kind.shortUnit
             captionColor = .secondary
@@ -551,20 +496,20 @@ struct CardioFitnessCardView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(kind.tint)
                     Text(kind.title)
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11, weight: .semibold, design: AppTheme.Typography.fontDesign))
                         .foregroundColor(.primary.opacity(0.85))
                         .lineLimit(1)
                 }
 
                 Text(valueText)
-                    .font(.system(.headline, design: .rounded).weight(.bold))
+                    .font(AppTheme.Typography.numericFont(.headline, weight: .bold))
                     .foregroundColor(.primary)
                     .monospacedDigit()
                     .contentTransition(.numericText())
                     .lineLimit(1)
 
                 Text(captionText)
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .font(.system(size: 10, weight: .medium, design: AppTheme.Typography.fontDesign))
                     .foregroundColor(captionColor)
                     .monospacedDigit()
                     .lineLimit(1)
@@ -585,23 +530,5 @@ struct CardioFitnessCardView: View {
             )
         }
         .buttonStyle(.plain)
-    }
-
-    private func legendChip(color: Color, label: String, isDashed: Bool) -> some View {
-        HStack(spacing: 6) {
-            if isDashed {
-                HStack(spacing: 2) {
-                    Capsule().fill(color).frame(width: 5, height: 2)
-                    Capsule().fill(color).frame(width: 5, height: 2)
-                }
-            } else {
-                Circle()
-                    .fill(color)
-                    .frame(width: 7, height: 7)
-            }
-            Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundColor(.secondary)
-        }
     }
 }

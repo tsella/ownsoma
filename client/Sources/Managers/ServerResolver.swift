@@ -4,6 +4,7 @@ import UIKit
 
 extension Notification.Name {
     static let ownSomaCredentialsDidChange = Notification.Name("la.tsel.ownsoma.credentialsDidChange")
+    static let ownSomaServerTrustDidChange = Notification.Name("la.tsel.ownsoma.serverTrustDidChange")
 }
 
 /// Single source of truth for "which server should we talk to?" and server credentials.
@@ -369,6 +370,9 @@ enum ServerResolver {
     static func approve(_ url: URL) {
         guard !isApproved(url) else { return }
         UserDefaults.standard.set(approvedServers() + [canonical(url)], forKey: approvedKey)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .ownSomaServerTrustDidChange, object: nil)
+        }
     }
 
     /// Removes every stored entry for this server, including differently-cased ones written
@@ -395,6 +399,10 @@ enum ServerResolver {
         if var map = defaults.dictionary(forKey: cachedHostIPsKey) as? [String: String] {
             map.removeValue(forKey: target)
             defaults.set(map, forKey: cachedHostIPsKey)
+        }
+
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .ownSomaServerTrustDidChange, object: nil)
         }
     }
 }

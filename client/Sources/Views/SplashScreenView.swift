@@ -64,6 +64,7 @@ struct SplashScreenView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var designSystem = DesignSystemStore.shared
     @State private var startDate = Date()
     @State private var latestIsReady = false
     @State private var phase: SplashPhase = .animating
@@ -246,7 +247,7 @@ struct SplashScreenView: View {
     private func brandWordmark(t: Double) -> some View {
         VStack(spacing: 10) {
             Text("OwnSoma")
-                .font(.system(size: 33, weight: .bold, design: .rounded))
+                .font(.system(size: 33, weight: .bold, design: AppTheme.Typography.fontDesign))
                 .tracking(textAppeared ? 0.2 : 4.0)
                 .foregroundColor(AppTheme.Colors.splashTitlePrimary)
 
@@ -257,7 +258,7 @@ struct SplashScreenView: View {
                 vitalDot(color: AppTheme.Colors.ochre, phase: t * 4.5 - 2.1)
 
                 Text(isReady ? "Personal Health Telemetry" : "Syncing Vitals")
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .font(.system(size: 12, weight: .medium, design: AppTheme.Typography.fontDesign))
                     .tracking(0.6)
                     .foregroundColor(AppTheme.Colors.splashTitleSecondary)
                     .padding(.leading, 3)
@@ -265,11 +266,11 @@ struct SplashScreenView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
             .background(
-                Capsule()
+                RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                     .fill(AppTheme.Colors.splashGlassSurface)
             )
             .overlay(
-                Capsule()
+                RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                     .strokeBorder(AppTheme.Colors.splashGlassBorder, lineWidth: 0.75)
             )
         }

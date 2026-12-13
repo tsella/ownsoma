@@ -8,6 +8,7 @@ struct LogEntry: Identifiable, Sendable {
 }
 
 struct LogViewer: View {
+    @ObservedObject private var designSystem = DesignSystemStore.shared
     @State private var entries: [LogEntry] = []
     @State private var filteredEntries: [LogEntry] = []
     @State private var searchText = ""
@@ -18,32 +19,36 @@ struct LogViewer: View {
     @State private var showError = true
     
     var body: some View {
+        let _ = designSystem.activeDesign
         return VStack(spacing: 0) {
             // Filters
             HStack(spacing: 15) {
                 Toggle("DEBUG", isOn: $showDebug)
                     .toggleStyle(.button)
-                    .tint(.gray)
+                    .tint(AppTheme.Colors.inkSecondary)
                 Toggle("INFO", isOn: $showInfo)
                     .toggleStyle(.button)
-                    .tint(.blue)
+                    .tint(AppTheme.Colors.tealText)
                 Toggle("WARN", isOn: $showWarn)
                     .toggleStyle(.button)
-                    .tint(.orange)
+                    .tint(AppTheme.Colors.ochreText)
                 Toggle("ERROR", isOn: $showError)
                     .toggleStyle(.button)
-                    .tint(.red)
+                    .tint(AppTheme.Colors.coralText)
             }
             .padding()
-            .background(Color(UIColor.systemBackground))
+            .frame(maxWidth: .infinity)
+            .background(AppTheme.Colors.cardSurface)
             
-            Divider()
+            Rectangle()
+                .fill(AppTheme.Colors.cardBorder)
+                .frame(height: 1)
             
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if filteredEntries.isEmpty {
                         Text("No logs found.")
-                            .foregroundColor(.secondary)
+                            .foregroundColor(AppTheme.Colors.inkSecondary)
                             .padding()
                     }
                     
@@ -57,20 +62,24 @@ struct LogViewer: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(entry.timestamp)
                                     .font(.system(.caption2, design: .monospaced))
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(AppTheme.Colors.inkSecondary)
                                 Text(entry.message)
                                     .font(.system(.caption, design: .monospaced))
-                                    .foregroundColor(.primary)
+                                    .foregroundColor(AppTheme.Colors.inkPrimary)
                             }
                         }
                         .padding(.vertical, 4)
                         .padding(.horizontal)
                         
-                        Divider()
+                        Rectangle()
+                            .fill(AppTheme.Colors.subtleBorder)
+                            .frame(height: 1)
                     }
                 }
             }
+            .background(AppTheme.Colors.groupedBackground)
         }
+        .background(AppTheme.Colors.groupedBackground.ignoresSafeArea())
         .navigationTitle("Debug Logs")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "Search logs...")
@@ -179,10 +188,10 @@ struct LogViewer: View {
     
     private func color(for level: LogLevel) -> Color {
         switch level {
-        case .debug: return .gray
-        case .info: return .blue
-        case .warn: return .orange
-        case .error: return .red
+        case .debug: return AppTheme.Colors.inkSecondary
+        case .info: return AppTheme.Colors.tealText
+        case .warn: return AppTheme.Colors.ochreText
+        case .error: return AppTheme.Colors.coralText
         }
     }
 }

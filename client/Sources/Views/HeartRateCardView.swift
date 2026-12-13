@@ -375,63 +375,34 @@ struct HeartRateCardView: View {
     var healthStore: HKHealthStore? = nil
 
     @AppStorage("cardCollapsed_heartRate") private var isCollapsed = false
+    @ObservedObject private var designSystem = DesignSystemStore.shared
     @State private var selectedBucket: HeartRateBucket?
-    @State private var scale: ChartTimeScale = .day
-    @State private var periodOffset: Int = 0
-    @State private var comparisonMode: PeriodComparisonMode = .off
-    @State private var explorerSummary: HealthVitalsStore.HeartRatePeriodComparisonSummary?
-    @State private var isExplorerLoading = false
+    @State private var explorer = PeriodExplorerState<HealthVitalsStore.HeartRatePeriodComparisonSummary>(scale: .day)
     @State private var selectedExplorerPoint: TimeSeriesBucketPoint?
 
     private var isDefaultWindow: Bool {
-        scale == .day && periodOffset == 0 && comparisonMode == .off
-    }
-
-    private var resolvedWindow: ResolvedPeriodWindow {
-        ResolvedPeriodWindow.resolve(
-            scale: scale,
-            periodOffset: periodOffset,
-            comparison: comparisonMode
-        )
+        explorer.isDefaultWindow(scale: .day)
     }
 
     private var queryTaskKey: String {
-        "\(scale.rawValue)|\(periodOffset)|\(comparisonMode.rawValue)|\(isAuthorized)"
+        explorer.taskKey(authorized: isAuthorized)
     }
 
     var body: some View {
-        let window = explorerSummary?.heartRate.window ?? resolvedWindow
+        let window = explorer.summary?.heartRate.window ?? explorer.resolvedWindow
 
         CollapsibleCard(isCollapsed: $isCollapsed, accessibilityTitle: "Heart Rate") {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Image(systemName: "heart.fill")
-                        .font(.subheadline)
-                        .foregroundColor(AppTheme.Colors.coral)
-                    Text("Heart Rate")
-                        .font(.system(.headline, design: .rounded))
-                        .foregroundColor(.primary)
-                }
-
-                Text(subtitleText(window: window))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-            }
+            DesignCardHeader(
+                title: "Heart Rate",
+                subtitle: subtitleText(window: window)
+            )
         } headerTrailing: {
             if let readout = headerReadout {
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text(readout)
-                        .font(.system(.title3, design: .rounded).weight(.bold))
-                        .foregroundColor(AppTheme.Colors.coral)
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
-                    Text("bpm")
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.top, 1)
+                DesignHeaderBadge(
+                    text: readout,
+                    unit: "bpm",
+                    tint: AppTheme.Colors.coral
+                )
                 .animation(AppTheme.Animations.readoutUpdate, value: readout)
             }
         } content: {
@@ -442,6 +413,9 @@ struct HeartRateCardView: View {
                     .padding(.vertical, 8)
             } else {
                 HStack(spacing: 12) {
+                    let rhrText = displayedRHR.map { "\(Int($0.rounded())) bpm" } ?? "recent"
+                    let hrvText = displayedHRV.map { "\(Int($0.rounded())) ms" } ?? "recent"
+
                     MetricIndicatorTile(
                         title: "RHR",
                         icon: "heart.text.square.fill",
@@ -464,9 +438,7 @@ struct HeartRateCardView: View {
                 }
 
                 PeriodComparisonBar(
-                    scale: $scale,
-                    periodOffset: $periodOffset,
-                    comparisonMode: $comparisonMode,
+                    state: $explorer,
                     window: window,
                     accent: AppTheme.Colors.coral,
                     deltaBadgeText: explorerDeltaText(window: window),
@@ -483,15 +455,15 @@ struct HeartRateCardView: View {
                         }
 
                         HStack(spacing: 10) {
-                            legendChip(color: AppTheme.Colors.coral, label: "HR", isDashed: false)
+                            VitalsLegendChip(color: AppTheme.Colors.coral, label: "HR")
                             if summary.restingHeartRateBPM != nil {
-                                legendChip(color: AppTheme.Colors.slateTeal, label: "RHR", isDashed: true)
+                                VitalsLegendChip(color: AppTheme.Colors.slateTeal, label: "RHR", style: .dashed)
                             }
                             if !summary.sleepWindows.isEmpty {
-                                legendChip(color: AppTheme.Colors.sleepDeep, label: "Sleep", isDashed: false)
+                                VitalsLegendChip(color: AppTheme.Colors.sleepDeep, label: "Sleep")
                             }
                             if !summary.workouts.isEmpty {
-                                legendChip(color: AppTheme.Colors.ochre, label: "Activity", isDashed: false)
+                                VitalsLegendChip(color: AppTheme.Colors.ochre, label: "Activity")
                             }
                             Spacer(minLength: 4)
                             Text(selectedBucket == nil ? "Hold & drag" : selectedSampleCountLabel)
@@ -502,50 +474,41 @@ struct HeartRateCardView: View {
                         }
                         .padding(.top, 2)
                     } else if isLoading {
-                        HStack {
-                            Spacer()
-                            ProgressView()
-                                .padding(.vertical, 52)
-                            Spacer()
-                        }
+                        PeriodCardLoadingPlaceholder(verticalPadding: 52)
                     } else {
-                        Text("No heart rate samples recorded in the last 24 hours.")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 40)
+                        PeriodCardEmptyPlaceholder("No heart rate samples recorded in the last 24 hours.", verticalPadding: 40)
                     }
-                } else if let explorer = explorerSummary, !explorer.heartRate.isEmpty {
-                    let hrSummary = explorer.heartRate
+                } else if let periodData = explorer.summary, !periodData.heartRate.isEmpty {
+                    let hrSummary = periodData.heartRate
                     MultiScaleComparisonLineChart(
                         summary: hrSummary,
                         seriesTitle: "Heart Rate",
                         accent: AppTheme.Colors.coral,
                         showMinMaxRangeBars: true,
-                        sleepWindows: window.scale == .day ? explorer.sleepWindows : [],
-                        workoutWindows: window.scale == .day ? explorer.workouts : [],
+                        sleepWindows: window.scale == .day ? periodData.sleepWindows : [],
+                        workoutWindows: window.scale == .day ? periodData.workouts : [],
                         formatValue: { "\(Int($0.rounded()))" },
                         formatAxisValue: { "\(Int($0.rounded()))" },
                         selectedPoint: $selectedExplorerPoint
                     )
                     .frame(height: 200)
 
-                    if hasExplorerEventChips(explorer, scale: window.scale) {
-                        explorerEventSummaryStrip(explorer, window: window)
+                    if hasExplorerEventChips(periodData, scale: window.scale) {
+                        explorerEventSummaryStrip(periodData, window: window)
                     }
 
                     HStack(spacing: 10) {
-                        legendChip(color: AppTheme.Colors.coral, label: window.scale == .day ? "HR" : "\(window.primaryShortLabel) avg & range", isDashed: false)
+                        VitalsLegendChip(color: AppTheme.Colors.coral, label: window.scale == .day ? "HR" : "\(window.primaryShortLabel) avg & range")
                         if window.hasComparison, let compShort = window.comparisonShortLabel {
-                            legendChip(color: AppTheme.Colors.slateTeal, label: "vs \(compShort)", isDashed: true)
+                            VitalsLegendChip(color: AppTheme.Colors.slateTeal, label: "vs \(compShort)", style: .dashed)
                         } else if let avg = hrSummary.primaryAverage {
-                            legendChip(color: AppTheme.Colors.slateTeal, label: "Avg \(Int(avg.rounded())) bpm", isDashed: true)
+                            VitalsLegendChip(color: AppTheme.Colors.slateTeal, label: "Avg \(Int(avg.rounded())) bpm", style: .dashed)
                         }
-                        if window.scale == .day && !explorer.sleepWindows.isEmpty {
-                            legendChip(color: AppTheme.Colors.sleepDeep, label: "Sleep", isDashed: false)
+                        if window.scale == .day && !periodData.sleepWindows.isEmpty {
+                            VitalsLegendChip(color: AppTheme.Colors.sleepDeep, label: "Sleep")
                         }
-                        if window.scale == .day && !explorer.workouts.isEmpty {
-                            legendChip(color: AppTheme.Colors.ochre, label: "Activity", isDashed: false)
+                        if window.scale == .day && !periodData.workouts.isEmpty {
+                            VitalsLegendChip(color: AppTheme.Colors.ochre, label: "Activity")
                         }
                         Spacer(minLength: 4)
                         Text(explorerFooterLabel(hrSummary: hrSummary, window: window))
@@ -555,54 +518,33 @@ struct HeartRateCardView: View {
                             .lineLimit(1)
                     }
                     .padding(.top, 2)
-                } else if isExplorerLoading || isLoading {
-                    HStack {
-                        Spacer()
-                        ProgressView()
-                            .padding(.vertical, 52)
-                        Spacer()
-                    }
+                } else if explorer.isLoading || isLoading {
+                    PeriodCardLoadingPlaceholder(verticalPadding: 52)
                 } else {
-                    Text("No heart rate samples recorded in \(window.primaryLabel.lowercased()).")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 40)
+                    PeriodCardEmptyPlaceholder("No heart rate samples recorded in \(window.primaryLabel.lowercased()).", verticalPadding: 40)
                 }
             }
         }
-        .onChange(of: queryTaskKey) {
-            selectedBucket = nil
-            selectedExplorerPoint = nil
-        }
-        .task(id: queryTaskKey) {
-            guard isAuthorized, !isDefaultWindow,
-                  let vitalsStore, let healthStore else {
-                explorerSummary = nil
-                isExplorerLoading = false
-                return
+        .periodExplorerTask(
+            id: queryTaskKey,
+            isEnabled: isAuthorized && !isDefaultWindow && vitalsStore != nil && healthStore != nil,
+            state: $explorer,
+            onResetSelection: {
+                selectedBucket = nil
+                selectedExplorerPoint = nil
             }
-            isExplorerLoading = true
-            let win = resolvedWindow
-            let loaded = await vitalsStore.loadHeartRateComparison(
-                healthStore: healthStore,
-                window: win
-            )
-            guard !Task.isCancelled else { return }
-            withAnimation(AppTheme.Animations.chartUpdate) {
-                explorerSummary = loaded
-                isExplorerLoading = false
-            }
+        ) { win in
+            guard let vitalsStore, let healthStore else { return nil }
+            return await vitalsStore.loadHeartRateComparison(healthStore: healthStore, window: win)
         }
     }
 
     private var displayedRHR: Double? {
-        isDefaultWindow ? summary?.restingHeartRateBPM : explorerSummary?.restingHeartRateAverage
+        isDefaultWindow ? summary?.restingHeartRateBPM : explorer.summary?.restingHeartRateAverage
     }
 
     private var displayedHRV: Double? {
-        isDefaultWindow ? summary?.hrvMilliseconds : explorerSummary?.hrvAverage
+        isDefaultWindow ? summary?.hrvMilliseconds : explorer.summary?.hrvAverage
     }
 
     private var headerReadout: String? {
@@ -615,11 +557,11 @@ struct HeartRateCardView: View {
         if let pt = selectedExplorerPoint {
             return "\(Int(pt.value.rounded()))"
         }
-        return explorerSummary?.heartRate.primaryAverage.map { "\(Int($0.rounded()))" }
+        return explorer.summary?.heartRate.primaryAverage.map { "\(Int($0.rounded()))" }
     }
 
     private func explorerDeltaText(window: ResolvedPeriodWindow) -> String? {
-        guard !isDefaultWindow, let delta = explorerSummary?.heartRate.delta else { return nil }
+        guard !isDefaultWindow, let delta = explorer.summary?.heartRate.delta else { return nil }
         let r = Int(delta.rounded())
         let formatted = "\(r > 0 ? "+" : "")\(r) bpm"
         if window.hasComparison, let compShort = window.comparisonShortLabel {
@@ -629,7 +571,7 @@ struct HeartRateCardView: View {
     }
 
     private var explorerDeltaColor: Color {
-        guard !isDefaultWindow, let delta = explorerSummary?.heartRate.delta else { return .secondary }
+        guard !isDefaultWindow, let delta = explorer.summary?.heartRate.delta else { return .secondary }
         if abs(delta) < 1.0 { return .secondary }
         return delta < 0 ? AppTheme.Colors.emerald : AppTheme.Colors.coral
     }
@@ -639,7 +581,7 @@ struct HeartRateCardView: View {
         window: ResolvedPeriodWindow
     ) -> String {
         guard let pt = selectedExplorerPoint else { return "Hold & drag" }
-        let tol: TimeInterval = window.scale == .day ? 90 * 60 : (window.scale == .year ? 20 * 86_400 : 18 * 3600)
+        let tol = MultiScaleComparisonLineChart.matchTolerance(for: window.scale)
         if window.hasComparison,
            let comp = hrSummary.nearestComparison(to: pt.date, maxDistance: tol) {
             let cDate = MultiScaleComparisonLineChart.formatPointDate(comp.originalDate, scale: window.scale)
@@ -682,23 +624,23 @@ struct HeartRateCardView: View {
                 }
                 return "Avg \(Int(pt.value.rounded())) bpm"
             }()
-            if window.scale == .day, let explorer = explorerSummary {
-                if let workout = explorer.workout(at: pt.date) {
+            if window.scale == .day, let periodData = explorer.summary {
+                if let workout = periodData.workout(at: pt.date) {
                     return "\(dStr) · \(workout.activityName) · \(rangeText)"
                 }
-                if explorer.sleepWindow(at: pt.date) != nil {
+                if periodData.sleepWindow(at: pt.date) != nil {
                     return "\(dStr) · Sleep · \(rangeText)"
                 }
             }
             return "\(dStr) · \(rangeText)"
         }
         if window.hasComparison,
-           let pAvg = explorerSummary?.heartRate.primaryAverage,
-           let cAvg = explorerSummary?.heartRate.comparisonAverage,
+           let pAvg = explorer.summary?.heartRate.primaryAverage,
+           let cAvg = explorer.summary?.heartRate.comparisonAverage,
            let compShort = window.comparisonShortLabel {
             return "Avg \(Int(pAvg.rounded())) vs \(Int(cAvg.rounded())) bpm (\(compShort))"
         }
-        if let hr = explorerSummary?.heartRate, !hr.primaryPoints.isEmpty {
+        if let hr = explorer.summary?.heartRate, !hr.primaryPoints.isEmpty {
             let mins = hr.primaryPoints.compactMap { $0.minValue ?? $0.value }
             let maxs = hr.primaryPoints.compactMap { $0.maxValue ?? $0.value }
             if let lo = mins.min(), let hi = maxs.max() {
@@ -854,12 +796,12 @@ struct HeartRateCardView: View {
                 .foregroundColor(tint)
                 .frame(width: 13, height: 13)
             Text(title)
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .font(.system(size: 11, weight: .semibold, design: AppTheme.Typography.fontDesign))
                 .foregroundColor(.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
             Text(detail)
-                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .font(.system(size: 11, weight: .medium, design: AppTheme.Typography.fontDesign))
                 .foregroundColor(.secondary)
                 .monospacedDigit()
                 .lineLimit(1)
@@ -868,11 +810,11 @@ struct HeartRateCardView: View {
         .padding(.horizontal, 10)
         .frame(height: 26)
         .background(
-            Capsule()
+            RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                 .fill(tint.opacity(isHighlighted ? 0.24 : 0.12))
         )
         .overlay(
-            Capsule()
+            RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                 .strokeBorder(tint.opacity(isHighlighted ? 0.55 : 0.24), lineWidth: 1)
         )
     }
@@ -880,24 +822,6 @@ struct HeartRateCardView: View {
     private var selectedSampleCountLabel: String {
         guard let bucket = selectedBucket else { return "" }
         return "\(bucket.count) sample\(bucket.count == 1 ? "" : "s")"
-    }
-
-    private func legendChip(color: Color, label: String, isDashed: Bool) -> some View {
-        HStack(spacing: 6) {
-            if isDashed {
-                HStack(spacing: 2) {
-                    Capsule().fill(color).frame(width: 5, height: 2)
-                    Capsule().fill(color).frame(width: 5, height: 2)
-                }
-            } else {
-                Circle()
-                    .fill(color)
-                    .frame(width: 7, height: 7)
-            }
-            Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundColor(.secondary)
-        }
     }
 
     private func heartRateChart(_ data: HeartRate24hSummary) -> some View {
@@ -961,16 +885,16 @@ struct HeartRateCardView: View {
                     .lineStyle(StrokeStyle(lineWidth: 1.25, dash: [4, 4]))
                     .annotation(position: .top, alignment: .leading, spacing: 3) {
                         Text("RHR \(Int(rhr.rounded()))")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .font(.system(size: 10, weight: .semibold, design: AppTheme.Typography.fontDesign))
                             .foregroundColor(AppTheme.Colors.slateTeal)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(
-                                Capsule()
+                                RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                                     .fill(AppTheme.Colors.cardSurface.opacity(0.92))
                             )
                             .overlay(
-                                Capsule()
+                                RoundedRectangle(cornerRadius: AppTheme.Layout.pillCornerRadius, style: .continuous)
                                     .strokeBorder(AppTheme.Colors.slateTeal.opacity(0.28), lineWidth: 0.75)
                             )
                     }
@@ -1049,25 +973,14 @@ struct HeartRateCardView: View {
                 AxisValueLabel(anchor: .top) {
                     if let date = value.as(Date.self) {
                         Text(date.formatted(.dateTime.hour(.defaultDigits(amPM: .abbreviated))))
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .font(.system(size: 10, weight: .medium, design: AppTheme.Typography.fontDesign))
                             .foregroundColor(.secondary)
                     }
                 }
             }
         }
         .chartYAxis {
-            AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: AppTheme.Layout.gridStroke)
-                    .foregroundStyle(AppTheme.Colors.gridLine)
-                AxisValueLabel {
-                    if let bpm = value.as(Double.self) {
-                        Text("\(Int(bpm.rounded()))")
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                    }
-                }
-            }
+            MultiScaleComparisonLineChart.trailingYAxis { (bpm: Double) in "\(Int(bpm.rounded()))" }
         }
         .chartLegend(.hidden)
         .chartOverlay { proxy in

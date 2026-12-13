@@ -19,18 +19,10 @@ struct BiomarkerTrackerCardView: View {
             isCollapsed: $isCollapsed,
             accessibilityTitle: "Biomarker Tracker",
             headerLeading: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "drop.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(AppTheme.Colors.coral)
-                        Text("Biomarker Tracker")
-                            .font(.headline.weight(.semibold))
-                    }
-                    Text("\(summary.panelCount) panels · \(summary.markerCount) markers")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
+                DesignCardHeader(
+                    title: "Biomarker Tracker",
+                    subtitle: "\(summary.panelCount) panels · \(summary.markerCount) markers"
+                )
             },
             headerTrailing: {
                 Button {
